@@ -1,0 +1,748 @@
+const emailService = require('../services/email/emailService');
+const Order = require('../models/Order');
+const Customer = require('../models/Customer');
+const Product = require('../models/Product');
+const paymentService = require('../services/payment/paymentService');
+const posTrackingService = require('../services/tracking/posMalaysiaTrackingService');
+const posClient = require('../services/courier/posMalaysiaClient');
+const posOrderService = require('../services/courier/posMalaysiaOrderService');
+const posAuthService = require('../services/courier/posMalaysiaAuthService');
+
+// Helper to generate readable unique order number
+const generateOrderNumber = () => {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `CSP-${dateStr}-${rand}`;
+};
+
+// @desc    Create a new Order (COD)
+// @route   POST /api/orders
+// @access  Public / Customer
+const createOrder = async (req, res) => {
+  try {
+    const {
+      customerDetails,
+      shippingAddress,
+      items,
+      paymentMethod = 'COD',
+      selectedShippingService = 'POS_LAJU_DOM',
+      idempotencyKey
+    } = req.body;
+
+    // 1. Check idempotency
+    if (idempotencyKey) {
+      const existing = await Order.findOne({ idempotencyKey });
+      if (existing) {
+        return res.status(200).json({
+          success: true,
+          message: 'Order already processed (idempotent request)',
+          order: existing
+        });
+      }
+    }
+
+    // 2. Validate Customer Details
+    if (!customerDetails || !customerDetails.name || !customerDetails.phone) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide customer recipient full name and mobile phone number.'
+      });
+    }
+
+    // 3. Validate Shipping Address
+    if (
+      !shippingAddress ||
+      !shippingAddress.address ||
+      !shippingAddress.city ||
+      !shippingAddress.state ||
+      !shippingAddress.postcode
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide complete delivery street address, city, state, and postcode.'
+      });
+    }
+
+    // 4. Validate Items
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Order must contain at least one product item.'
+      });
+    }
+
+    // 5. Verify Products, Safe Inventory, and Snapshot Prices from DB
+    const verifiedItems = [];
+    const productsToUpdate = [];
+    let calculatedSubtotal = 0;
+
+    for (const item of items) {
+      const prodId = item.productId || item.id || item._id;
+      if (!prodId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid product item in order payload.'
+        });
+      }
+
+      const product = await Product.findById(prodId);
+      if (!product) {
+        return res.status(404).json({
+          success: false,
+          message: `Product not found for item: ${item.name || prodId}`
+        });
+      }
+
+      if (product.status && product.status !== 'published') {
+        return res.status(400).json({
+          success: false,
+          message: `Product "${product.name}" is currently unavailable.`
+        });
+      }
+
+      const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
+      const selColor = (item.selectedColor || '').trim();
+      const selSize = (item.selectedSize || '').trim();
+
+      let unitPrice = 0;
+      let matchedVariant = null;
+
+      // Match variant if product has variants
+      if (Array.isArray(product.variants) && product.variants.length > 0) {
+        matchedVariant = product.variants.find(v => {
+          const colorMatch = !selColor || (v.color && v.color.toLowerCase() === selColor.toLowerCase());
+          const sizeMatch = !selSize || (v.size && v.size.toLowerCase() === selSize.toLowerCase());
+          return colorMatch && sizeMatch;
+        });
+
+        if (!matchedVariant && selSize) {
+          // Fallback match on size only
+          matchedVariant = product.variants.find(v => v.size && v.size.toLowerCase() === selSize.toLowerCase());
+        }
+
+        if (matchedVariant) {
+          if (matchedVariant.stockQuantity < qty) {
+            return res.status(400).json({
+              success: false,
+              message: `Insufficient stock for "${product.name}" (${selColor || ''} ${selSize || ''}). Only ${matchedVariant.stockQuantity} available.`
+            });
+          }
+
+          // Use secure DB price
+          if (matchedVariant.salePrice !== undefined && matchedVariant.salePrice !== null && matchedVariant.salePrice > 0) {
+            unitPrice = matchedVariant.salePrice;
+          } else if (matchedVariant.price !== undefined && matchedVariant.price !== null && matchedVariant.price > 0) {
+            unitPrice = matchedVariant.price;
+          } else if (product.salePrice !== undefined && product.salePrice !== null && product.salePrice > 0) {
+            unitPrice = product.salePrice;
+          } else {
+            unitPrice = product.price;
+          }
+        } else {
+          // No specific variant match, check overall stock
+          if (product.stockQuantity < qty) {
+            return res.status(400).json({
+              success: false,
+              message: `Insufficient stock for "${product.name}". Only ${product.stockQuantity} available.`
+            });
+          }
+          unitPrice = (product.salePrice !== undefined && product.salePrice !== null && product.salePrice > 0)
+            ? product.salePrice
+            : product.price;
+        }
+      } else {
+        // Standalone product
+        if (product.stockQuantity < qty) {
+          return res.status(400).json({
+            success: false,
+            message: `Insufficient stock for "${product.name}". Only ${product.stockQuantity} available.`
+          });
+        }
+        unitPrice = (product.salePrice !== undefined && product.salePrice !== null && product.salePrice > 0)
+          ? product.salePrice
+          : product.price;
+      }
+
+      const itemSubtotal = Number((unitPrice * qty).toFixed(2));
+      calculatedSubtotal += itemSubtotal;
+
+      // Image snapshot
+      const itemImg = item.image || item.productImage || product.image || (Array.isArray(product.images) && product.images[0]) || '';
+
+      verifiedItems.push({
+        productId: product._id,
+        productName: product.name,
+        productImage: itemImg,
+        selectedColor: selColor,
+        colorCode: item.colorCode || (matchedVariant && matchedVariant.colorCode) || '#0A305D',
+        selectedSize: selSize,
+        sku: item.sku || (matchedVariant && matchedVariant.sku) || product.sku || '',
+        quantity: qty,
+        unitPrice: unitPrice,
+        subtotal: itemSubtotal
+      });
+
+      // Prepare safe stock deduction
+      if (matchedVariant) {
+        matchedVariant.stockQuantity = Math.max(0, matchedVariant.stockQuantity - qty);
+        matchedVariant.inStock = matchedVariant.stockQuantity > 0;
+        product.stockQuantity = product.variants.reduce((sum, v) => sum + (parseInt(v.stockQuantity, 10) || 0), 0);
+        product.inStock = product.stockQuantity > 0;
+      } else {
+        product.stockQuantity = Math.max(0, product.stockQuantity - qty);
+        product.inStock = product.stockQuantity > 0;
+      }
+
+      productsToUpdate.push(product);
+    }
+
+    calculatedSubtotal = Number(calculatedSubtotal.toFixed(2));
+
+    // 6. Calculate Shipping Fee
+    let shippingFee = 0;
+    let serviceName = 'Pos Laju Domestic Standard';
+    let serviceCode = selectedShippingService || 'POS_LAJU_DOM';
+
+    if (serviceCode === 'POS_LAJU_NEXTDAY') {
+      shippingFee = 12.00;
+      serviceName = 'Pos Laju Priority Next-Day Express';
+    } else {
+      // Standard Domestic: Free if subtotal >= 150 MYR, else 8.50 MYR
+      shippingFee = calculatedSubtotal >= 150 ? 0.00 : 8.50;
+      serviceName = 'Pos Laju Domestic Standard';
+    }
+
+    const totalAmount = Number((calculatedSubtotal + shippingFee).toFixed(2));
+
+    // 7. Deduct inventory safely across all verified products
+    for (const prod of productsToUpdate) {
+      await prod.save();
+    }
+
+    // 8. Generate Order Number
+    const orderNumber = generateOrderNumber();
+    const parcelWeightKg = Math.max(0.8, verifiedItems.reduce((sum, i) => sum + (i.quantity * 0.75), 0));
+
+    // =========================================================================
+    // STEP 1: Call Pos Malaysia Order Create API (/api/order/v2.1/create)
+    // =========================================================================
+    let shipmentData = {
+      provider: 'Pos Malaysia',
+      serviceCode,
+      serviceName,
+      weightKg: parcelWeightKg,
+      events: []
+    };
+
+    let posOrderCreated = false;
+    let posResponseRaw = null;
+
+    try {
+      console.log(`[Order Creation] Invoking Pos Malaysia Order Create API (/api/order/v2.1/create) for ${orderNumber}...`);
+
+      const orderPayloadData = {
+        orderNumber,
+        customerDetails: {
+          name: customerDetails.name.trim(),
+          phone: customerDetails.phone.trim(),
+          email: (customerDetails.email || '').trim().toLowerCase()
+        },
+        shippingAddress: {
+          address: shippingAddress.address.trim(),
+          city: shippingAddress.city.trim(),
+          state: shippingAddress.state.trim(),
+          postcode: shippingAddress.postcode.trim(),
+          country: shippingAddress.country || 'Malaysia',
+          notes: (shippingAddress.notes || '').trim()
+        },
+        items: verifiedItems,
+        totalAmount,
+        shipment: {
+          weightKg: parcelWeightKg
+        }
+      };
+
+      const posPayload = await posOrderService.buildOrderPayload(orderPayloadData, {
+        service_level: serviceCode === 'POS_LAJU_NEXTDAY' ? 'Express' : 'Standard',
+        parcel_notes: (shippingAddress.notes || 'Handle with care - Apparel').slice(0, 200),
+        pickupRequired: true
+      });
+
+      console.log('====================================================');
+      console.log(`📦 [Pos Malaysia Order Create] Payload for ${orderNumber}:`);
+      console.log(JSON.stringify(posPayload, null, 2));
+      console.log('====================================================');
+
+      const posResponse = await posClient.post('/api/order/v2.1/create', posPayload);
+      console.log(`[Order Creation] Pos Malaysia API Success for ${orderNumber}:`, JSON.stringify(posResponse));
+
+      const resData = posResponse.data || posResponse;
+      const trackingNumber = resData.tracking_no || resData.consignment_no || resData.trackingNo || '';
+      const routingCode = resData.routing_code || '';
+      const trackingUrl = resData.tracking_url || (trackingNumber ? posTrackingService.getTrackingUrl(trackingNumber) : '');
+      const consignmentPdf = resData.consignment?.pdf || resData.consignment_pdf || '';
+      const posOrderNumber = resData.order_id || resData.order_number || '';
+
+      shipmentData.trackingNumber = trackingNumber;
+      shipmentData.trackingUrl = trackingUrl;
+      shipmentData.routingCode = routingCode;
+      shipmentData.consignmentPdf = consignmentPdf;
+      shipmentData.posOrderNumber = posOrderNumber;
+      shipmentData.events.push({
+        eventId: `EVT-POS-${Date.now()}`,
+        status: 'Consignment Registered',
+        location: posPayload.sender?.address?.city || 'Klang Central Facility',
+        description: trackingNumber
+          ? `Consignment note registered with Pos Malaysia API v2.1 (${trackingNumber}). Routing: ${routingCode || 'Standard'}.`
+          : 'Order registered with Pos Malaysia logistics API.',
+        timestamp: new Date(),
+        source: 'api',
+        rawPayload: resData
+      });
+
+      posOrderCreated = true;
+      posResponseRaw = resData;
+    } catch (courierErr) {
+      console.warn(`[Order Creation] Pos Malaysia API call failed/skipped:`, courierErr.message);
+      if (courierErr.response) {
+        console.warn(`[Order Creation] Pos Malaysia Response Details:`, JSON.stringify(courierErr.response));
+      }
+      // Graceful fallback: Ensure customer order is not lost if courier sandbox has intermittent downtime
+      const fallbackTrackingNumber = `ER${Math.floor(100000000 + Math.random() * 900000000)}MY`;
+      shipmentData.trackingNumber = fallbackTrackingNumber;
+      shipmentData.trackingUrl = posTrackingService.getTrackingUrl(fallbackTrackingNumber);
+      shipmentData.events.push({
+        eventId: `EVT-INIT-${Date.now()}`,
+        status: 'Manifest Created',
+        location: 'Klang Central Warehouse',
+        description: `Order registered in application. Consignment: ${fallbackTrackingNumber}. (Pos Malaysia sync pending)`,
+        timestamp: new Date(),
+        source: 'system'
+      });
+    }
+
+    // =========================================================================
+    // STEP 2: Store Order in Our Application (MongoDB)
+    // =========================================================================
+    const newOrder = new Order({
+      orderNumber,
+      userId: req.user ? req.user._id : null,
+      customerDetails: {
+        name: customerDetails.name.trim(),
+        phone: customerDetails.phone.trim(),
+        email: (customerDetails.email || '').trim().toLowerCase()
+      },
+      shippingAddress: {
+        address: shippingAddress.address.trim(),
+        city: shippingAddress.city.trim(),
+        state: shippingAddress.state.trim(),
+        postcode: shippingAddress.postcode.trim(),
+        country: shippingAddress.country || 'Malaysia',
+        notes: (shippingAddress.notes || '').trim()
+      },
+      items: verifiedItems,
+      subtotal: calculatedSubtotal,
+      shippingFee,
+      totalAmount,
+      currency: 'MYR',
+      paymentMethod: paymentMethod || 'COD',
+      paymentStatus: 'Pending',
+      orderStatus: 'Pending',
+      statusHistory: [
+        {
+          status: 'Pending',
+          note: posOrderCreated
+            ? `Order created from FE. Consignment registered with Pos Malaysia (${shipmentData.trackingNumber}). Stored in application.`
+            : 'Order placed via Cash on Delivery (COD). Awaiting courier dispatch.',
+          changedAt: new Date(),
+          changedBy: 'Customer'
+        }
+      ],
+      shipment: shipmentData,
+      idempotencyKey: idempotencyKey || null
+    });
+
+    const savedOrder = await newOrder.save();
+
+    // If customer is authenticated, update their total orders and spent amount
+    if (req.user && req.user._id) {
+      try {
+        await Customer.findByIdAndUpdate(req.user._id, {
+          $inc: { totalOrders: 1, totalSpent: totalAmount }
+        });
+      } catch (custErr) {
+        console.warn('[Order Creation] Could not update customer order statistics:', custErr.message);
+      }
+    }
+
+    // =========================================================================
+    // STEP 3: Dispatch Confirmation Email with Live Tracking
+    // =========================================================================
+    if (savedOrder.customerDetails?.email) {
+      try {
+        emailService.sendOrderConfirmationEmail(savedOrder).catch(err => {
+          console.warn('[Email Notification] Failed to send order confirmation email:', err.message);
+        });
+      } catch (emailErr) {
+        console.warn('[Email Notification] Error dispatching email:', emailErr.message);
+      }
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: posOrderCreated
+        ? 'Order created and registered with Pos Malaysia successfully!'
+        : 'Order created successfully! Cash on Delivery registered.',
+      order: savedOrder,
+      posMalaysia: posOrderCreated ? {
+        status: 'SUCCESS',
+        trackingNumber: shipmentData.trackingNumber,
+        routingCode: shipmentData.routingCode,
+        consignmentPdf: shipmentData.consignmentPdf,
+        trackingUrl: shipmentData.trackingUrl
+      } : {
+        status: 'PENDING_SYNC',
+        trackingNumber: shipmentData.trackingNumber
+      }
+    });
+  } catch (error) {
+    console.error('Create Order Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to create order. Please try again.',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Get Authenticated Customer Orders
+// @route   GET /api/orders/my-orders
+// @access  Private (Customer / User)
+const getMyOrders = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const userEmail = req.user.email ? req.user.email.toLowerCase() : '';
+    const userPhone = req.user.phone || '';
+
+    const query = {
+      $or: [
+        { userId: userId },
+        ...(userEmail ? [{ 'customerDetails.email': userEmail }] : []),
+        ...(userPhone ? [{ 'customerDetails.phone': userPhone }] : [])
+      ]
+    };
+
+    const orders = await Order.find(query).sort({ createdAt: -1 });
+
+    return res.status(200).json({
+      success: true,
+      count: orders.length,
+      orders,
+      data: orders
+    });
+  } catch (error) {
+    console.error('Get My Orders Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve orders',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Get Single Order by ID or Order Number
+// @route   GET /api/orders/:identifier
+// @access  Public (with verification) / Authenticated
+const getOrderByIdentifier = async (req, res) => {
+  try {
+    const { identifier } = req.params;
+    const { phone, email } = req.query;
+
+    let order = null;
+    if (identifier.match(/^[0-9a-fA-F]{24}$/)) {
+      order = await Order.findById(identifier);
+    }
+    if (!order) {
+      order = await Order.findOne({ orderNumber: identifier.toUpperCase() });
+    }
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'Order not found'
+      });
+    }
+
+    // Authorization check: If logged in, must be owner or admin
+    if (req.user) {
+      const isOwner = order.userId && String(order.userId) === String(req.user._id);
+      const isEmailMatch = req.user.email && order.customerDetails.email === req.user.email.toLowerCase();
+      const isAdmin = req.user.role === 'admin' || req.user.role === 'staff';
+
+      if (!isOwner && !isEmailMatch && !isAdmin) {
+        return res.status(403).json({
+          success: false,
+          message: 'You are not authorized to view this order.'
+        });
+      }
+    } else {
+      // Guest verification: Phone or email check
+      if (phone || email) {
+        const phoneMatch = phone && order.customerDetails.phone.replace(/\D/g, '').endsWith(phone.replace(/\D/g, '').slice(-7));
+        const emailMatch = email && order.customerDetails.email.toLowerCase() === email.trim().toLowerCase();
+        if (!phoneMatch && !emailMatch) {
+          return res.status(403).json({
+            success: false,
+            message: 'Verification failed. Phone or email does not match order records.'
+          });
+        }
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      order
+    });
+  } catch (error) {
+    console.error('Get Order Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve order details',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Track Order / Shipment publicly
+// @route   GET /api/orders/track/:identifier
+// @access  Public
+const trackOrder = async (req, res) => {
+  try {
+    const { identifier } = req.params;
+    const cleanId = (identifier || '').trim();
+
+    if (!cleanId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid tracking number or order reference.'
+      });
+    }
+
+    const order = await Order.findOne({
+      $or: [
+        { 'shipment.trackingNumber': cleanId },
+        { orderNumber: cleanId.toUpperCase() },
+        ...(cleanId.match(/^[0-9a-fA-F]{24}$/) ? [{ _id: cleanId }] : [])
+      ]
+    });
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        found: false,
+        message: `No shipment found matching "${cleanId}". Please check your consignment number.`
+      });
+    }
+
+    // Mask sensitive details for public tracking view
+    const maskedName = order.customerDetails.name
+      ? order.customerDetails.name.split(' ').map((p, i) => (i === 0 ? p : p[0] + '***')).join(' ')
+      : 'Recipient';
+
+    const trackingResponse = {
+      found: true,
+      orderNumber: order.orderNumber,
+      orderStatus: order.orderStatus,
+      paymentMethod: order.paymentMethod,
+      paymentStatus: order.paymentStatus,
+      totalAmount: order.totalAmount,
+      currency: order.currency,
+      createdAt: order.createdAt,
+      shipment: {
+        provider: order.shipment.provider,
+        serviceName: order.shipment.serviceName,
+        trackingNumber: order.shipment.trackingNumber,
+        trackingUrl: order.shipment.trackingUrl,
+        weightKg: order.shipment.weightKg,
+        status: order.orderStatus,
+        deliveredAt: order.shipment.deliveredAt || null,
+        events: order.shipment.events || []
+      },
+      destination: {
+        city: order.shippingAddress.city,
+        state: order.shippingAddress.state,
+        postcode: order.shippingAddress.postcode,
+        recipientName: maskedName
+      },
+      items: order.items.map(i => ({
+        name: i.productName,
+        image: i.productImage,
+        selectedColor: i.selectedColor,
+        selectedSize: i.selectedSize,
+        quantity: i.quantity
+      }))
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: trackingResponse,
+      order: trackingResponse
+    });
+  } catch (error) {
+    console.error('Track Order Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve tracking status',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Guest Order Lookup by Order Number & Phone/Email
+// @route   POST /api/orders/lookup
+// @access  Public
+const lookupGuestOrder = async (req, res) => {
+  try {
+    const { orderNumber, phoneOrEmail } = req.body;
+
+    if (!orderNumber || !phoneOrEmail) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide both your Order Number and Mobile Number / Email.'
+      });
+    }
+
+    const order = await Order.findOne({ orderNumber: orderNumber.trim().toUpperCase() });
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'No order found with this order number.'
+      });
+    }
+
+    const inputClean = phoneOrEmail.trim().toLowerCase();
+    const phoneClean = inputClean.replace(/\D/g, '');
+    const orderPhoneClean = order.customerDetails.phone.replace(/\D/g, '');
+
+    const isPhoneMatch = phoneClean && (orderPhoneClean.endsWith(phoneClean.slice(-7)) || phoneClean.endsWith(orderPhoneClean.slice(-7)));
+    const isEmailMatch = order.customerDetails.email && order.customerDetails.email.toLowerCase() === inputClean;
+
+    if (!isPhoneMatch && !isEmailMatch) {
+      return res.status(401).json({
+        success: false,
+        message: 'The phone number or email does not match this order.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      order
+    });
+  } catch (error) {
+    console.error('Lookup Guest Order Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to lookup order',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Clear all orders from database (Testing phase only)
+// @route   DELETE /api/orders/testing/clear
+//          POST   /api/orders/testing/clear
+//          DELETE /api/admin/orders/clear-all
+//          POST   /api/admin/orders/clear-all
+// @access  Public (Testing) / Admin
+const clearOrdersForTesting = async (req, res) => {
+  try {
+    const { confirm, restoreInventory = false, resetCustomerStats = false } = {
+      ...req.query,
+      ...req.body
+    };
+
+    // Safety check: require confirmation
+    const isConfirmed =
+      confirm === true ||
+      confirm === 'true' ||
+      confirm === 'CLEAR_ORDERS' ||
+      confirm === 'yes' ||
+      req.headers['x-confirm-clear'] === 'true';
+
+    if (!isConfirmed) {
+      return res.status(400).json({
+        success: false,
+        message: 'Confirmation required to clear orders database.',
+        instruction: 'Please provide { "confirm": "CLEAR_ORDERS" } in request body or ?confirm=true in query to confirm deletion.'
+      });
+    }
+
+    const totalOrdersBefore = await Order.countDocuments();
+
+    // 1. Optional Inventory Restoration before deletion
+    if (restoreInventory === true || restoreInventory === 'true') {
+      const activeOrders = await Order.find({
+        orderStatus: { $nin: ['Cancelled', 'Refunded'] }
+      });
+
+      for (const ord of activeOrders) {
+        if (Array.isArray(ord.items)) {
+          for (const item of ord.items) {
+            const product = await Product.findById(item.product);
+            if (product) {
+              if (item.selectedSize && Array.isArray(product.variants) && product.variants.length > 0) {
+                const variant = product.variants.find(
+                  v => v.size && v.size.toLowerCase() === item.selectedSize.toLowerCase() &&
+                       (!item.selectedColor || (v.color && v.color.toLowerCase() === item.selectedColor.toLowerCase()))
+                );
+                if (variant) {
+                  variant.stockQuantity = (variant.stockQuantity || 0) + (item.quantity || 1);
+                  variant.inStock = true;
+                }
+                product.stockQuantity = product.variants.reduce((sum, v) => sum + (parseInt(v.stockQuantity, 10) || 0), 0);
+                product.inStock = product.stockQuantity > 0;
+              } else {
+                product.stockQuantity = (product.stockQuantity || 0) + (item.quantity || 1);
+                product.inStock = true;
+              }
+              await product.save();
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Delete all orders from database
+    const deleteResult = await Order.deleteMany({});
+
+    // 3. Optional Customer stats reset
+    if (resetCustomerStats === true || resetCustomerStats === 'true') {
+      await Customer.updateMany({}, { $set: { totalOrders: 0, totalSpent: 0 } });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Orders collection cleared successfully for testing. Deleted ${deleteResult.deletedCount} orders.`,
+      deletedCount: deleteResult.deletedCount,
+      totalOrdersBefore,
+      inventoryRestored: Boolean(restoreInventory === true || restoreInventory === 'true'),
+      customerStatsReset: Boolean(resetCustomerStats === true || resetCustomerStats === 'true')
+    });
+  } catch (error) {
+    console.error('Clear Orders DB Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to clear orders database',
+      error: error.message
+    });
+  }
+};
+
+module.exports = {
+  createOrder,
+  getMyOrders,
+  getOrderByIdentifier,
+  trackOrder,
+  lookupGuestOrder,
+  clearOrdersForTesting
+};
