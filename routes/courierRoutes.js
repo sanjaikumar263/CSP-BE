@@ -19,7 +19,9 @@ const {
   reschedulePosPickup,
   cancelPosPickup,
   rawReschedulePickup,
-  rawCancelPickup
+  rawCancelPickup,
+  getPickupAddresses,
+  savePickupAddress
 } = require('../controllers/courierController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 
@@ -44,6 +46,9 @@ router.post('/bulk/preview-payload', previewBulkOrdersPayload);
 router.post('/bulk/create-shipments', createBulkPosShipments);
 
 // 5. Courier Pickup Operations (POST /api/pickup/create)
+router.get('/pickup-addresses', getPickupAddresses);
+router.post('/pickup-addresses', savePickupAddress);
+router.put('/pickup-addresses/:addressId', savePickupAddress);
 router.post('/pickup/preview-payload', previewPickupPayload);
 router.post('/pickup/create', createPosPickup);
 router.post('/pickup/re-schedule', reschedulePosPickup);

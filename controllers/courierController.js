@@ -4,6 +4,7 @@ const posOrderService = require('../services/courier/posMalaysiaOrderService');
 const posPickupService = require('../services/courier/posMalaysiaPickupService');
 const posTrackingService = require('../services/tracking/posMalaysiaTrackingService');
 const Order = require('../models/Order');
+const StoreInfo = require('../models/StoreInfo');
 
 // @desc    Test Pos Malaysia OAuth2 Authentication (Stage/Prod)
 // @route   GET /api/admin/courier/test-auth
@@ -31,9 +32,9 @@ const getCourierStatus = async (req, res) => {
   const env = posAuthService.getEnvironment();
   const baseUrl = posAuthService.getBaseUrl();
   const isConfigured = posAuthService.isConfigured();
-  const accountNumberConfigured = Boolean(
-    process.env.POS_MALAYSIA_ACCOUNT_NUMBER || process.env.COURIER_ACCOUNT_NUMBER
-  );
+  const accountNumber =
+    process.env.POS_MALAYSIA_ACCOUNT_NUMBER || process.env.COURIER_ACCOUNT_NUMBER || '';
+  const accountNumberConfigured = Boolean(accountNumber);
 
   return res.status(200).json({
     success: true,
@@ -41,7 +42,8 @@ const getCourierStatus = async (req, res) => {
     environment: env,
     baseUrl,
     isConfigured,
-    accountNumberConfigured
+    accountNumberConfigured,
+    accountNumber
   });
 };
 
@@ -574,6 +576,183 @@ const rawCancelPickup = async (req, res) => {
   }
 };
 
+const DEFAULT_DB_PICKUP_ADDRESSES = [
+  {
+    id: 'addr-klang-default',
+    name: 'CHENNAI SILK PALACE SDN. BHD. -',
+    companyName: 'CHENNAI SILK PALACE SDN. BHD. -',
+    code: '+60',
+    phone: '163271822',
+    fullPhone: '+60163271822',
+    address: '- 1, JALAN ISTANA, KAWASAN 1, -',
+    cleanAddress: '1, JALAN ISTANA, KAWASAN 1',
+    email: 'chennaisilkpalace_sdn_bhd@yahoo.com',
+    country: 'Malaysia',
+    postcode: '41000',
+    state: 'Selangor',
+    city: 'KLANG',
+    isDefault: true
+  },
+  {
+    id: 'addr-ipoh',
+    name: 'Chennai Silk Palace (Ipoh Showroom)',
+    companyName: 'Chennai Silk Palace (Ipoh)',
+    code: '+60',
+    phone: '52557272',
+    fullPhone: '+6052557272',
+    address: 'No. 1, Jalan Sultan Iskandar',
+    cleanAddress: 'No. 1, Jalan Sultan Iskandar',
+    email: 'ipoh@chennaisilkpalace.com',
+    country: 'Malaysia',
+    postcode: '30000',
+    state: 'Perak',
+    city: 'Ipoh',
+    isDefault: false
+  },
+  {
+    id: 'addr-penang',
+    name: 'Chennai Silk Palace (Penang Showroom)',
+    companyName: 'Chennai Silk Palace (Penang)',
+    code: '+60',
+    phone: '42502727',
+    fullPhone: '+6042502727',
+    address: 'No. 28, Lebuh Penang',
+    cleanAddress: 'No. 28, Lebuh Penang',
+    email: 'penang@chennaisilkpalace.com',
+    country: 'Malaysia',
+    postcode: '10200',
+    state: 'Pulau Pinang',
+    city: 'Georgetown',
+    isDefault: false
+  }
+];
+
+// @desc    Get saved Pos Malaysia Pickup Addresses from MongoDB
+// @route   GET /api/admin/courier/pickup-addresses
+// @access  Private (Admin Only)
+const getPickupAddresses = async (req, res) => {
+  try {
+    let store = await StoreInfo.findOne({});
+    if (!store) {
+      store = await StoreInfo.create({ pickupAddresses: DEFAULT_DB_PICKUP_ADDRESSES });
+    } else if (!Array.isArray(store.pickupAddresses) || store.pickupAddresses.length === 0) {
+      store.pickupAddresses = DEFAULT_DB_PICKUP_ADDRESSES;
+      await store.save();
+    }
+
+    return res.status(200).json({
+      success: true,
+      pickupAddresses: store.pickupAddresses
+    });
+  } catch (error) {
+    console.error('[Courier Controller] Get Pickup Addresses Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch pickup addresses from database',
+      error: error.message
+    });
+  }
+};
+
+// @desc    Add or Update a Pos Malaysia Pickup Address in MongoDB
+// @route   POST /api/admin/courier/pickup-addresses
+// @route   PUT /api/admin/courier/pickup-addresses/:addressId
+// @access  Private (Admin Only)
+const savePickupAddress = async (req, res) => {
+  try {
+    const { addressId } = req.params;
+    const {
+      id,
+      name,
+      companyName,
+      code = '+60',
+      phone,
+      address,
+      email,
+      country = 'Malaysia',
+      postcode,
+      state,
+      city,
+      isDefault = false
+    } = req.body;
+
+    if (!name || !phone || !address || !email || !postcode || !state || !city) {
+      return res.status(400).json({
+        success: false,
+        message: 'Name, phone, address, email, postcode, state, and city are required.'
+      });
+    }
+
+    let store = await StoreInfo.findOne({});
+    if (!store) {
+      store = await StoreInfo.create({ pickupAddresses: DEFAULT_DB_PICKUP_ADDRESSES });
+    }
+    if (!Array.isArray(store.pickupAddresses) || store.pickupAddresses.length === 0) {
+      store.pickupAddresses = [...DEFAULT_DB_PICKUP_ADDRESSES];
+    }
+
+    const cleanPhone = `${code || '+60'}${String(phone).replace(/^(\+?60|0)/, '')}`.replace(/[^\d+]/g, '');
+    const cleanAddr = String(address).replace(/^[-,\s]+|[-,\s]+$/g, '').trim() || String(address).trim();
+    const targetId = addressId || id || `addr-${Date.now()}`;
+
+    const existingIdx = store.pickupAddresses.findIndex(a => a.id === targetId || String(a._id) === String(targetId));
+
+    if (Boolean(isDefault)) {
+      store.pickupAddresses.forEach(a => {
+        a.isDefault = false;
+      });
+    }
+
+    const addressObj = {
+      id: targetId,
+      name: String(name).trim(),
+      companyName: String(companyName || name).trim(),
+      code: String(code || '+60').trim(),
+      phone: String(phone).trim(),
+      fullPhone: cleanPhone,
+      address: String(address).trim(),
+      cleanAddress: cleanAddr,
+      email: String(email).trim().toLowerCase(),
+      country: String(country || 'Malaysia').trim(),
+      postcode: String(postcode).trim(),
+      state: String(state).trim(),
+      city: String(city).trim(),
+      isDefault: Boolean(isDefault)
+    };
+
+    if (existingIdx >= 0) {
+      store.pickupAddresses[existingIdx] = addressObj;
+    } else {
+      if (Boolean(isDefault)) {
+        store.pickupAddresses.unshift(addressObj);
+      } else {
+        store.pickupAddresses.push(addressObj);
+      }
+    }
+
+    // Ensure at least one default exists
+    if (!store.pickupAddresses.some(a => a.isDefault) && store.pickupAddresses.length > 0) {
+      store.pickupAddresses[0].isDefault = true;
+    }
+
+    await store.save();
+
+    return res.status(200).json({
+      success: true,
+      message: existingIdx >= 0 ? 'Pickup address updated in MongoDB' : 'New pickup address saved to MongoDB',
+      savedAddress: addressObj,
+      pickupAddresses: store.pickupAddresses
+    });
+  } catch (error) {
+    console.error('[Courier Controller] Save Pickup Address Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to save pickup address to database',
+      error: error.message
+    });
+  }
+};
+
 module.exports = {
   testPosAuth,
   getCourierStatus,
@@ -593,5 +772,7 @@ module.exports = {
   reschedulePosPickup,
   cancelPosPickup,
   rawReschedulePickup,
-  rawCancelPickup
+  rawCancelPickup,
+  getPickupAddresses,
+  savePickupAddress
 };

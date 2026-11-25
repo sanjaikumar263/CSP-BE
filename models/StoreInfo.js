@@ -27,6 +27,23 @@ const achievementItemSchema = new mongoose.Schema({
   tag: { type: String, default: '', trim: true }
 });
 
+const pickupAddressSchema = new mongoose.Schema({
+  id: { type: String, required: true, trim: true },
+  name: { type: String, required: true, trim: true },
+  companyName: { type: String, default: '', trim: true },
+  code: { type: String, default: '+60', trim: true },
+  phone: { type: String, required: true, trim: true },
+  fullPhone: { type: String, default: '', trim: true },
+  address: { type: String, required: true, trim: true },
+  cleanAddress: { type: String, default: '', trim: true },
+  email: { type: String, required: true, trim: true },
+  country: { type: String, default: 'Malaysia', trim: true },
+  postcode: { type: String, required: true, trim: true },
+  state: { type: String, required: true, trim: true },
+  city: { type: String, required: true, trim: true },
+  isDefault: { type: Boolean, default: false }
+});
+
 const storeInfoSchema = new mongoose.Schema(
   {
     // Contact & Address Details
@@ -173,6 +190,61 @@ const storeInfoSchema = new mongoose.Schema(
     achievements: {
       type: [achievementItemSchema],
       default: []
+    },
+
+    // Authorized Pos Malaysia Courier Pickup Addresses
+    pickupAddresses: {
+      type: [pickupAddressSchema],
+      default: [
+        {
+          id: 'addr-klang-default',
+          name: 'CHENNAI SILK PALACE SDN. BHD. -',
+          companyName: 'CHENNAI SILK PALACE SDN. BHD. -',
+          code: '+60',
+          phone: '163271822',
+          fullPhone: '+60163271822',
+          address: '- 1, JALAN ISTANA, KAWASAN 1, -',
+          cleanAddress: '1, JALAN ISTANA, KAWASAN 1',
+          email: 'chennaisilkpalace_sdn_bhd@yahoo.com',
+          country: 'Malaysia',
+          postcode: '41000',
+          state: 'Selangor',
+          city: 'KLANG',
+          isDefault: true
+        },
+        {
+          id: 'addr-ipoh',
+          name: 'Chennai Silk Palace (Ipoh Showroom)',
+          companyName: 'Chennai Silk Palace (Ipoh)',
+          code: '+60',
+          phone: '52557272',
+          fullPhone: '+6052557272',
+          address: 'No. 1, Jalan Sultan Iskandar',
+          cleanAddress: 'No. 1, Jalan Sultan Iskandar',
+          email: 'ipoh@chennaisilkpalace.com',
+          country: 'Malaysia',
+          postcode: '30000',
+          state: 'Perak',
+          city: 'Ipoh',
+          isDefault: false
+        },
+        {
+          id: 'addr-penang',
+          name: 'Chennai Silk Palace (Penang Showroom)',
+          companyName: 'Chennai Silk Palace (Penang)',
+          code: '+60',
+          phone: '42502727',
+          fullPhone: '+6042502727',
+          address: 'No. 28, Lebuh Penang',
+          cleanAddress: 'No. 28, Lebuh Penang',
+          email: 'penang@chennaisilkpalace.com',
+          country: 'Malaysia',
+          postcode: '10200',
+          state: 'Pulau Pinang',
+          city: 'Georgetown',
+          isDefault: false
+        }
+      ]
     },
 
     // Entrepreneur Journey Timeline Milestones

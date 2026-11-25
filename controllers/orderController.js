@@ -257,6 +257,7 @@ const createOrder = async (req, res) => {
         },
         items: verifiedItems,
         totalAmount,
+        paymentMethod: (paymentMethod || 'COD').toUpperCase(),
         shipment: {
           weightKg: parcelWeightKg
         }
@@ -265,7 +266,7 @@ const createOrder = async (req, res) => {
       const posPayload = await posOrderService.buildOrderPayload(orderPayloadData, {
         service_level: serviceCode === 'POS_LAJU_NEXTDAY' ? 'Express' : 'Standard',
         parcel_notes: (shippingAddress.notes || 'Handle with care - Apparel').slice(0, 200),
-        pickupRequired: true
+        pickupRequired: false
       });
 
       console.log('====================================================');
@@ -273,7 +274,20 @@ const createOrder = async (req, res) => {
       console.log(JSON.stringify(posPayload, null, 2));
       console.log('====================================================');
 
-      const posResponse = await posClient.post('/api/order/v2.1/create', posPayload);
+      let posResponse;
+      try {
+        posResponse = await posClient.post('/api/order/v2.1/create', posPayload);
+      } catch (firstPosErr) {
+        const errMsg = String(firstPosErr.message || firstPosErr.response?.message || '');
+        if (/COD service is not enabled for this account/i.test(errMsg) && posPayload.added_services) {
+          console.warn(`[Order Creation] Pos Malaysia returned "${errMsg}" for account ${posPayload.account_number}. Retrying /api/order/v2.1/create without added_services COD so live consignment is still generated...`);
+          const fallbackPayload = { ...posPayload };
+          delete fallbackPayload.added_services;
+          posResponse = await posClient.post('/api/order/v2.1/create', fallbackPayload);
+        } else {
+          throw firstPosErr;
+        }
+      }
       console.log(`[Order Creation] Pos Malaysia API Success for ${orderNumber}:`, JSON.stringify(posResponse));
 
       const resData = posResponse.data || posResponse;

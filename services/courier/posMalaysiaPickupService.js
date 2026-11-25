@@ -79,9 +79,9 @@ class PosMalaysiaPickupService {
   }
 
   /**
-   * Resolve default on-site pickup address from StoreInfo or environment
+   * Resolve default on-site pickup address from StoreInfo (MongoDB) or environment
    */
-  async getDefaultPickupAddress() {
+  async getDefaultPickupAddress(pickupAddressId = null) {
     let store = null;
     try {
       if (mongoose.connection && mongoose.connection.readyState === 1) {
@@ -91,45 +91,80 @@ class PosMalaysiaPickupService {
       console.warn('[Pickup Service] StoreInfo lookup warning:', err.message);
     }
 
+    let dbDefaultPickup = null;
+    if (Array.isArray(store?.pickupAddresses) && store.pickupAddresses.length > 0) {
+      if (pickupAddressId) {
+        dbDefaultPickup = store.pickupAddresses.find(
+          a => a.id === pickupAddressId || String(a._id) === String(pickupAddressId)
+        );
+      }
+      if (!dbDefaultPickup) {
+        dbDefaultPickup = store.pickupAddresses.find(a => a.isDefault) || store.pickupAddresses[0];
+      }
+    }
+
     return {
       name:
+        dbDefaultPickup?.cleanName ||
+        (dbDefaultPickup?.name ? dbDefaultPickup.name.replace(/^[-,\s]+|[-,\s]+$/g, '').trim() : '') ||
         process.env.POS_MALAYSIA_PICKUP_CONTACT_NAME ||
         process.env.POS_MALAYSIA_SENDER_NAME ||
-        'Radhika Menon',
+        'CHENNAI SILK PALACE SDN. BHD.',
       phone_number: this.formatMalaysianPhone(
+        dbDefaultPickup?.fullPhone ||
+        dbDefaultPickup?.phone ||
         process.env.POS_MALAYSIA_PICKUP_PHONE ||
         process.env.POS_MALAYSIA_SENDER_PHONE ||
         store?.phone ||
         store?.whatsapp ||
-        '+60333727272'
+        '+60163271822'
       ),
       email:
+        dbDefaultPickup?.email ||
         process.env.POS_MALAYSIA_PICKUP_EMAIL ||
         process.env.POS_MALAYSIA_SENDER_EMAIL ||
         store?.email ||
-        'orders@chennaisilkpalace.com',
+        'chennaisilkpalace_sdn_bhd@yahoo.com',
       address1:
+        dbDefaultPickup?.cleanAddress ||
+        (dbDefaultPickup?.address ? dbDefaultPickup.address.replace(/^[-,\s]+|[-,\s]+$/g, '').trim() : '') ||
         process.env.POS_MALAYSIA_PICKUP_ADDRESS1 ||
         process.env.POS_MALAYSIA_SENDER_ADDRESS1 ||
-        'No. 1, Jalan Istana',
+        '1, JALAN ISTANA, KAWASAN 1',
       address2:
         process.env.POS_MALAYSIA_PICKUP_ADDRESS2 ||
         process.env.POS_MALAYSIA_SENDER_ADDRESS2 ||
-        'Klang Central Warehouse Bay 3',
+        '',
       city:
+        dbDefaultPickup?.city ||
         process.env.POS_MALAYSIA_PICKUP_CITY ||
         process.env.POS_MALAYSIA_SENDER_CITY ||
-        'Klang',
+        'KLANG',
       state:
+        dbDefaultPickup?.state ||
         process.env.POS_MALAYSIA_PICKUP_STATE ||
         process.env.POS_MALAYSIA_SENDER_STATE ||
         'Selangor',
       country: 'MY',
       postcode:
+        dbDefaultPickup?.postcode ||
         process.env.POS_MALAYSIA_PICKUP_POSTCODE ||
         process.env.POS_MALAYSIA_SENDER_POSTCODE ||
         '41000'
     };
+  }
+
+  /**
+   * Resolve Pos Malaysia contract account number, preferring configured .env over placeholder '8800000000'
+   */
+  resolveAccountNumber(providedAccountNumber) {
+    const envAccount = process.env.POS_MALAYSIA_ACCOUNT_NUMBER || process.env.COURIER_ACCOUNT_NUMBER || '';
+    const cleanProvided = String(providedAccountNumber || '').trim();
+    if (cleanProvided && !(cleanProvided === '8800000000' && envAccount)) {
+      return cleanProvided;
+    }
+    if (envAccount) return envAccount;
+    return posAuthService.getEnvironment() === 'stage' ? '8800000000' : '';
   }
 
   /**
@@ -141,15 +176,11 @@ class PosMalaysiaPickupService {
    * @param {Object} options.pickup_detail
    */
   async buildPickupPayload(options = {}) {
-    const defaultAddress = await this.getDefaultPickupAddress();
+    const defaultAddress = await this.getDefaultPickupAddress(options.pickupAddressId);
     const customDetail = options.pickup_detail || {};
     const customAddr = customDetail.address || options.address || {};
 
-    const accountNumber =
-      options.account_number ||
-      process.env.POS_MALAYSIA_ACCOUNT_NUMBER ||
-      process.env.COURIER_ACCOUNT_NUMBER ||
-      (posAuthService.getEnvironment() === 'stage' ? '8800000000' : '');
+    const accountNumber = this.resolveAccountNumber(options.account_number);
 
     if (!accountNumber) {
       throw new Error('Contract account_number is required to book a pickup with Pos Malaysia.');
@@ -167,15 +198,21 @@ class PosMalaysiaPickupService {
       throw new Error('consignment_list cannot exceed 200 tracking numbers per pickup request.');
     }
 
-    const pickupDateFormatted = this.formatPickupDate(
+    let pickupDateFormatted = this.formatPickupDate(
       customDetail.pickup_date || options.pickup_date,
       options.pickup_time || customDetail.pickup_time || '10:00:00'
     );
 
-    // Validate future date
+    // Ensure pickup_date is always in the future (auto-adjust if user selected today with an earlier morning time)
     const parsedDate = new Date(pickupDateFormatted.replace(' ', 'T'));
-    if (isNaN(parsedDate.getTime()) || parsedDate.getTime() <= Date.now()) {
-      throw new Error(`pickup_date (${pickupDateFormatted}) must be a valid timestamp in the future.`);
+    if (isNaN(parsedDate.getTime()) || parsedDate.getTime() <= Date.now() + 60000) {
+      const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const yyyy = tomorrow.getFullYear();
+      const mm = String(tomorrow.getMonth() + 1).padStart(2, '0');
+      const dd = String(tomorrow.getDate()).padStart(2, '0');
+      const timePart = pickupDateFormatted.split(' ')[1] || '10:00:00';
+      pickupDateFormatted = `${yyyy}-${mm}-${dd} ${timePart}`;
+      console.log(`[Pos Malaysia Pickup] Auto-adjusted past/current pickup_date to future timestamp: ${pickupDateFormatted}`);
     }
 
     const payload = {
@@ -203,17 +240,36 @@ class PosMalaysiaPickupService {
   }
 
   /**
-   * Execute Pos Malaysia Create Pickup API
+   * Execute Pos Malaysia Create Pickup API with automatic Staging ESB sync retry
    * POST /api/pickup/create
    * 
    * Success: { "message": "Request completed", "code": "MW0200" }
    * Failure: { "message": "Failed to create request", "code": "MW0400", "reason": [ ... ] }
    */
   async createPickup(payload) {
-    console.log('[Pos Malaysia Pickup] Dispatching POST /api/pickup/create with payload:', JSON.stringify(payload));
-    const response = await posClient.post('/api/pickup/create', payload);
-    console.log('[Pos Malaysia Pickup] API Response:', JSON.stringify(response));
-    return response;
+    const maxAttempts = 8;
+    const retryDelayMs = 12000; // 12 seconds between attempts (~84s total window for Staging ESB sync)
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        console.log(`[Pos Malaysia Pickup] Dispatching POST /api/pickup/create (Attempt ${attempt}/${maxAttempts}) with payload:`, JSON.stringify(payload));
+        const response = await posClient.post('/api/pickup/create', payload);
+        console.log('[Pos Malaysia Pickup] API Response:', JSON.stringify(response));
+        return response;
+      } catch (err) {
+        const reasons = Array.isArray(err.response?.reason) ? err.response.reason.join(' ') : '';
+        const isTrackingNotSyncedYet =
+          err.response?.code === 'MW0400' &&
+          /tracking number .* not found/i.test(reasons);
+
+        if (isTrackingNotSyncedYet && attempt < maxAttempts) {
+          console.log(`[Pos Malaysia Pickup] Tracking number not yet synced in Pos Malaysia ESB (Attempt ${attempt}/${maxAttempts}). Retrying in ${retryDelayMs / 1000}s...`);
+          await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   /**
@@ -430,6 +486,8 @@ class PosMalaysiaPickupService {
       trackingNumbers = [],
       consignment_list = [],
       pickup_date,
+      pickup_time,
+      pickup_detail,
       account_number
     } = options;
 
@@ -463,17 +521,16 @@ class PosMalaysiaPickupService {
       throw new Error('consignment_list cannot exceed 200 tracking numbers to re-schedule.');
     }
 
-    const formattedPickupDate = this.formatDateOnly(pickup_date);
-    const parsedDate = new Date(`${formattedPickupDate}T23:59:59`);
+    const formattedPickupDate = this.formatPickupDate(
+      pickup_detail?.pickup_date || pickup_date,
+      pickup_time || pickup_detail?.pickup_time || '10:00:00'
+    );
+    const parsedDate = new Date(formattedPickupDate.replace(' ', 'T'));
     if (isNaN(parsedDate.getTime()) || parsedDate.getTime() <= Date.now()) {
-      throw new Error(`pickup_date (${formattedPickupDate}) must be a valid date in the future (YYYY-MM-DD).`);
+      throw new Error(`pickup_date (${formattedPickupDate}) must be a valid timestamp in the future (YYYY-MM-DD HH:mm:ss).`);
     }
 
-    const accountNumber =
-      account_number ||
-      process.env.POS_MALAYSIA_ACCOUNT_NUMBER ||
-      process.env.COURIER_ACCOUNT_NUMBER ||
-      (posAuthService.getEnvironment() === 'stage' ? '8800000000' : '');
+    const accountNumber = this.resolveAccountNumber(account_number);
 
     if (!accountNumber) {
       throw new Error('Contract account_number is required to re-schedule pickup with Pos Malaysia.');
@@ -482,7 +539,9 @@ class PosMalaysiaPickupService {
     const payload = {
       account_number: accountNumber,
       consignment_list: targetConsignments,
-      pickup_date: formattedPickupDate
+      pickup_detail: {
+        pickup_date: formattedPickupDate
+      }
     };
 
     let apiResponse = null;
@@ -580,11 +639,7 @@ class PosMalaysiaPickupService {
       throw new Error('consignment_list is required and must contain at least 1 tracking number to cancel pickup.');
     }
 
-    const accountNumber =
-      account_number ||
-      process.env.POS_MALAYSIA_ACCOUNT_NUMBER ||
-      process.env.COURIER_ACCOUNT_NUMBER ||
-      (posAuthService.getEnvironment() === 'stage' ? '8800000000' : '');
+    const accountNumber = this.resolveAccountNumber(account_number);
 
     if (!accountNumber) {
       throw new Error('Contract account_number is required to cancel pickup with Pos Malaysia.');

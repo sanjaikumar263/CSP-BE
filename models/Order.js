@@ -306,6 +306,18 @@ const orderSchema = new mongoose.Schema(
         type: Number,
         default: 1.0
       },
+      pickup: {
+        requested: { type: Boolean, default: false },
+        pickupDate: { type: String, default: null },
+        pickupCode: { type: String, default: null },
+        bookedAt: { type: Date, default: null },
+        rescheduledAt: { type: Date, default: null },
+        cancelledAt: { type: Date, default: null },
+        cancelReason: { type: String, default: null },
+        consignmentsCount: { type: Number, default: 0 },
+        status: { type: String, default: null },
+        pickupDetail: { type: mongoose.Schema.Types.Mixed, default: null }
+      },
       events: [trackingEventSchema]
     },
     cancellation: {

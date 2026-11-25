@@ -24,7 +24,7 @@ class PosMalaysiaOrderService {
   }
 
   /**
-   * Resolve default sender details from StoreInfo or environment variables
+   * Resolve default sender details from StoreInfo (MongoDB pickupAddresses) or environment variables
    */
   async getSenderDetails(customSender = {}) {
     let store = null;
@@ -36,15 +36,25 @@ class PosMalaysiaOrderService {
       console.warn('[Pos Malaysia Order] Failed to read StoreInfo, using fallback:', err.message);
     }
 
+    const dbDefaultPickup = Array.isArray(store?.pickupAddresses) && store.pickupAddresses.length > 0
+      ? (store.pickupAddresses.find(a => a.isDefault) || store.pickupAddresses[0])
+      : null;
+
+    const dbCleanName = dbDefaultPickup?.name
+      ? dbDefaultPickup.name.replace(/^[-,\s]+|[-,\s]+$/g, '').trim()
+      : '';
+    const dbCleanAddr = dbDefaultPickup?.cleanAddress ||
+      (dbDefaultPickup?.address ? dbDefaultPickup.address.replace(/^[-,\s]+|[-,\s]+$/g, '').trim() : '');
+
     const defaultAddress = {
-      address1: process.env.POS_MALAYSIA_SENDER_ADDRESS1 || 'No. 1, Jalan Sultan Iskandar',
+      address1: dbCleanAddr || process.env.POS_MALAYSIA_SENDER_ADDRESS1 || '1, JALAN ISTANA, KAWASAN 1',
       address2: process.env.POS_MALAYSIA_SENDER_ADDRESS2 || '',
-      area: process.env.POS_MALAYSIA_SENDER_AREA || 'Pekan Ipoh',
-      city: process.env.POS_MALAYSIA_SENDER_CITY || 'Ipoh',
-      state: process.env.POS_MALAYSIA_SENDER_STATE || 'Perak',
+      area: dbDefaultPickup?.city || process.env.POS_MALAYSIA_SENDER_AREA || 'Klang',
+      city: dbDefaultPickup?.city || process.env.POS_MALAYSIA_SENDER_CITY || 'KLANG',
+      state: dbDefaultPickup?.state || process.env.POS_MALAYSIA_SENDER_STATE || 'Selangor',
       address_type: 'Others',
       country: process.env.POS_MALAYSIA_SENDER_COUNTRY || 'MY',
-      postcode: process.env.POS_MALAYSIA_SENDER_POSTCODE || '30000'
+      postcode: dbDefaultPickup?.postcode || process.env.POS_MALAYSIA_SENDER_POSTCODE || '41000'
     };
 
     return {
@@ -52,20 +62,24 @@ class PosMalaysiaOrderService {
       hide_sender_address: customSender.hide_sender_address || false,
       name:
         customSender.name ||
+        dbCleanName ||
         process.env.POS_MALAYSIA_SENDER_NAME ||
-        'Chennai Silk Palace Sdn. Bhd.',
+        'CHENNAI SILK PALACE SDN. BHD.',
       phone_number: this.formatMalaysianPhone(
         customSender.phone_number ||
+        dbDefaultPickup?.fullPhone ||
+        dbDefaultPickup?.phone ||
         process.env.POS_MALAYSIA_SENDER_PHONE ||
         store?.phone ||
         store?.whatsapp ||
-        '+60333727272'
+        '+60163271822'
       ),
       email:
         customSender.email ||
+        dbDefaultPickup?.email ||
         process.env.POS_MALAYSIA_SENDER_EMAIL ||
         store?.email ||
-        'info@chennaisilkpalace.com',
+        'chennaisilkpalace_sdn_bhd@yahoo.com',
       address: {
         ...defaultAddress,
         ...(customSender.address || {})
@@ -129,25 +143,31 @@ class PosMalaysiaOrderService {
       }
     ];
 
-    // Default pickup.required to true unless explicitly set to false
-    const pickupRequired = options.pickupRequired !== undefined
-      ? Boolean(options.pickupRequired)
-      : (options.pickup && options.pickup.required !== undefined
-          ? Boolean(options.pickup.required)
-          : true);
-
+    // Set pickup.required to false with timeslot in Order Create / Bulk Create
     const pickupObj = {
-      required: pickupRequired
-    };
-
-    if (pickupRequired) {
-      if (options.pickup?.date) {
-        pickupObj.date = options.pickup.date;
-      }
-      pickupObj.timeslot = options.pickup?.timeslot || {
+      required: false,
+      timeslot: options.pickup?.timeslot || {
         start_time: '09:00',
         end_time: '12:00'
-      };
+      }
+    };
+
+    // Build added_services: include COD if order is Cash on Delivery (amount as string with 2 decimals)
+    const isCodOrder = options.isCod !== undefined
+      ? Boolean(options.isCod)
+      : String(order.paymentMethod || 'COD').trim().toUpperCase() === 'COD';
+
+    const codAmountValue = Number(options.codAmount || order.totalAmount || 0);
+    let addedServices = [];
+    if (Array.isArray(options.added_services)) {
+      addedServices = options.added_services;
+    } else if (isCodOrder && codAmountValue > 0) {
+      addedServices = [
+        {
+          added_code: 'COD',
+          amount: codAmountValue.toFixed(2)
+        }
+      ];
     }
 
     return {
@@ -160,7 +180,7 @@ class PosMalaysiaOrderService {
       sender,
       receiver,
       parcel_details: parcelDetails,
-      added_services: Array.isArray(options.added_services) ? options.added_services : []
+      added_services: addedServices
     };
   }
 
@@ -197,7 +217,10 @@ class PosMalaysiaOrderService {
       pickup: individualItem.pickup,
       sender: individualItem.sender,
       receiver: individualItem.receiver,
-      parcel_details: individualItem.parcel_details
+      parcel_details: individualItem.parcel_details,
+      ...(Array.isArray(individualItem.added_services) && individualItem.added_services.length > 0
+        ? { added_services: individualItem.added_services }
+        : {})
     };
   }
 
@@ -250,7 +273,20 @@ class PosMalaysiaOrderService {
     console.log(JSON.stringify(payload, null, 2));
     console.log('====================================================');
 
-    const response = await posClient.post('/api/order/v2.1/create', payload);
+    let response;
+    try {
+      response = await posClient.post('/api/order/v2.1/create', payload);
+    } catch (firstErr) {
+      const errMsg = String(firstErr.message || firstErr.response?.message || '');
+      if (/COD service is not enabled for this account/i.test(errMsg) && payload.added_services) {
+        console.warn(`[Pos Malaysia Order] "${errMsg}" for account ${payload.account_number}. Retrying without added_services COD...`);
+        const retryPayload = { ...payload };
+        delete retryPayload.added_services;
+        response = await posClient.post('/api/order/v2.1/create', retryPayload);
+      } else {
+        throw firstErr;
+      }
+    }
     console.log('[Pos Malaysia Order] Create Order Response:', JSON.stringify(response));
 
     const resData = response.data || response;
