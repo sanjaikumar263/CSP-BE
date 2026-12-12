@@ -241,16 +241,30 @@ class PosMalaysiaOrderService {
       process.env.POS_MALAYSIA_SUBSCRIPTION_CODE ||
       'ORG.APP.VERSION';
 
-    const orderArray = orders.map(order =>
-      this.buildIndividualOrderItem(order, options, sender)
-    );
+    const productCode = options.product_code || '80000000';
+    const returnType = options.return_type || '01';
+    const mpsVal = Boolean(options.mps || false);
+
+    const orderArray = orders.map(order => {
+      const item = this.buildIndividualOrderItem(order, options, sender);
+      return {
+        product_code: productCode,
+        return_type: returnType,
+        mps: mpsVal,
+        ...item
+      };
+    });
 
     return {
       account_number: accountNumber,
+      product_code: productCode,
+      return_type: returnType,
       parcel: options.parcel || 'domestic',
+      webhook: options.webhook !== undefined ? options.webhook : true,
       service_level: options.service_level || 'Standard',
       subscription_code: subscriptionCode,
       platform: 'API',
+      mps: mpsVal,
       order: orderArray
     };
   }
@@ -375,21 +389,63 @@ class PosMalaysiaOrderService {
     console.log(`[Pos Malaysia Bulk] Submitting ${orders.length} orders to /api/order/v2.1/bulk-create...`);
 
     // Call bulk-create API via authenticated client (OAuth Bearer token attached automatically)
-    const response = await posClient.post('/api/order/v2.1/bulk-create', payload);
+    let response;
+    try {
+      response = await posClient.post('/api/order/v2.1/bulk-create', payload);
+    } catch (firstErr) {
+      const errMsg = String(firstErr.message || firstErr.response?.message || '');
+      const hasAddedServices = Array.isArray(payload.order) && payload.order.some(it => Array.isArray(it.added_services) && it.added_services.length > 0);
+      if (/COD service is not enabled for this account/i.test(errMsg) && hasAddedServices) {
+        console.warn(`[Pos Malaysia Bulk] "${errMsg}" for account ${payload.account_number}. Retrying bulk-create without added_services COD...`);
+        const retryPayload = {
+          ...payload,
+          order: payload.order.map(it => ({ ...it, added_services: [] }))
+        };
+        response = await posClient.post('/api/order/v2.1/bulk-create', retryPayload);
+      } else {
+        throw firstErr;
+      }
+    }
     console.log('[Pos Malaysia Bulk] Response received:', JSON.stringify(response));
 
-    const rawData = response.data || response.orders || response.order || response;
-    const resultsArray = Array.isArray(rawData) ? rawData : (Array.isArray(rawData.data) ? rawData.data : []);
+    const dataObj = response?.data || response || {};
+    const batchConsignmentPdf = dataObj?.consignment?.pdf || '';
+    const batchPickupNumber = dataObj?.pickup_number || '';
+    const errorMap = (dataObj?.error && typeof dataObj.error === 'object') ? dataObj.error : {};
+
+    let resultsArray = [];
+    if (dataObj.success && typeof dataObj.success === 'object' && !Array.isArray(dataObj.success)) {
+      resultsArray = Object.entries(dataObj.success).map(([tn, info]) => ({
+        tracking_no: tn,
+        ...(info || {}),
+        consignment_pdf: info?.consignment_label?.pdf || info?.consignment?.pdf || ''
+      }));
+    } else {
+      const rawData = response.data || response.orders || response.order || response;
+      resultsArray = Array.isArray(rawData) ? rawData : (Array.isArray(rawData.data) ? rawData.data : []);
+    }
 
     const processedResults = [];
 
     for (let i = 0; i < orders.length; i++) {
       const order = orders[i];
-      // Try to find matching result by orderNumber, reference number, or index
+      const orderIdStr = order._id ? String(order._id).toUpperCase() : '';
+      const orderNoUpper = String(order.orderNumber || '').toUpperCase();
+
+      // Match result by merchant_reference_number (_id or orderNumber), merchant_order_number, or index
       const itemResult = resultsArray.find(r => {
-        const refNo = r.merchant_order_number || r.reference?.merchant_order_number || r.order_number || r.reference_no;
-        return refNo && refNo.toUpperCase() === order.orderNumber.toUpperCase();
-      }) || resultsArray[i] || {};
+        const refCandidates = [
+          r.merchant_reference_number,
+          r.merchant_order_number,
+          r.reference?.merchant_reference_number,
+          r.reference?.merchant_order_number,
+          r.order_number,
+          r.reference_no
+        ]
+          .filter(Boolean)
+          .map(v => String(v).toUpperCase());
+        return refCandidates.includes(orderNoUpper) || (orderIdStr && refCandidates.includes(orderIdStr));
+      }) || (resultsArray.length === orders.length ? resultsArray[i] : null) || {};
 
       const trackingNumber =
         itemResult.tracking_no ||
@@ -400,9 +456,19 @@ class PosMalaysiaOrderService {
 
       const trackingUrl = itemResult.tracking_url || posTrackingService.getTrackingUrl(trackingNumber);
       const routingCode = itemResult.routing_code || '';
-      const consignmentPdf = itemResult.consignment?.pdf || itemResult.consignment_pdf || '';
-      const posOrderNumber = itemResult.order_id || itemResult.order_number || '';
-      const isItemSuccess = Boolean(trackingNumber || itemResult.status === 'success' || !itemResult.error);
+      const consignmentPdf =
+        itemResult.consignment_label?.pdf ||
+        itemResult.consignment?.pdf ||
+        itemResult.consignment_pdf ||
+        '';
+      const posOrderNumber = itemResult.order_id || itemResult.order_number || batchPickupNumber || '';
+      const itemSpecificError =
+        itemResult.error ||
+        itemResult.message ||
+        errorMap[order.orderNumber] ||
+        (order._id ? errorMap[String(order._id)] : null) ||
+        null;
+      const isItemSuccess = Boolean(trackingNumber);
 
       // Update Order document in MongoDB
       order.shipment = order.shipment || {};
@@ -447,7 +513,7 @@ class PosMalaysiaOrderService {
         trackingUrl,
         routingCode,
         consignmentPdf,
-        error: itemResult.error || itemResult.message || null
+        error: itemSpecificError
       });
     }
 
@@ -458,6 +524,8 @@ class PosMalaysiaOrderService {
       totalOrders: orders.length,
       successCount,
       failedCount: orders.length - successCount,
+      batchPickupNumber,
+      batchConsignmentPdf,
       results: processedResults,
       rawResponse: response
     };

@@ -7,6 +7,7 @@ const posTrackingService = require('../services/tracking/posMalaysiaTrackingServ
 const posClient = require('../services/courier/posMalaysiaClient');
 const posOrderService = require('../services/courier/posMalaysiaOrderService');
 const posAuthService = require('../services/courier/posMalaysiaAuthService');
+const { calculateOrderDelivery } = require('../utils/deliveryHelper');
 
 // Helper to generate readable unique order number
 const generateOrderNumber = () => {
@@ -73,6 +74,7 @@ const createOrder = async (req, res) => {
 
     // 5. Verify Products, Safe Inventory, and Snapshot Prices from DB
     const verifiedItems = [];
+    const deliveryCalcItems = [];
     const productsToUpdate = [];
     let calculatedSubtotal = 0;
 
@@ -182,6 +184,16 @@ const createOrder = async (req, res) => {
         subtotal: itemSubtotal
       });
 
+      deliveryCalcItems.push({
+        productId: product._id,
+        productName: product.name,
+        deliveryType: product.deliveryType === 'paid' ? 'paid' : 'free',
+        deliveryCharge: product.deliveryType === 'paid' ? Number(product.deliveryCharge || 0) : 0,
+        subtotal: itemSubtotal,
+        unitPrice: unitPrice,
+        quantity: qty
+      });
+
       // Prepare safe stock deduction
       if (matchedVariant) {
         matchedVariant.stockQuantity = Math.max(0, matchedVariant.stockQuantity - qty);
@@ -198,21 +210,16 @@ const createOrder = async (req, res) => {
 
     calculatedSubtotal = Number(calculatedSubtotal.toFixed(2));
 
-    // 6. Calculate Shipping Fee
-    let shippingFee = 0;
+    // 6. Calculate Product-Based Delivery Charges on Server (Never trust frontend delivery values)
     let serviceName = 'Pos Laju Domestic Standard';
     let serviceCode = selectedShippingService || 'POS_LAJU_DOM';
-
     if (serviceCode === 'POS_LAJU_NEXTDAY') {
-      shippingFee = 12.00;
       serviceName = 'Pos Laju Priority Next-Day Express';
-    } else {
-      // Standard Domestic: Free if subtotal >= 150 MYR, else 8.50 MYR
-      shippingFee = calculatedSubtotal >= 150 ? 0.00 : 8.50;
-      serviceName = 'Pos Laju Domestic Standard';
     }
 
-    const totalAmount = Number((calculatedSubtotal + shippingFee).toFixed(2));
+    const deliveryCalc = calculateOrderDelivery(deliveryCalcItems, calculatedSubtotal);
+    const shippingFee = deliveryCalc.deliveryCharge;
+    const totalAmount = deliveryCalc.grandTotal;
 
     // 7. Deduct inventory safely across all verified products
     for (const prod of productsToUpdate) {
@@ -224,98 +231,191 @@ const createOrder = async (req, res) => {
     const parcelWeightKg = Math.max(0.8, verifiedItems.reduce((sum, i) => sum + (i.quantity * 0.75), 0));
 
     // =========================================================================
-    // STEP 1: Call Pos Malaysia Order Create API (/api/order/v2.1/create)
+    // STEP 1: Call Pos Malaysia Order Create API (Single vs Bulk)
+    // - Single item (1 item, qty 1) -> POST /api/order/v2.1/create
+    // - Multiple items / qty > 1    -> POST /api/order/v2.1/bulk-create
     // =========================================================================
+    const totalItemUnits = verifiedItems.reduce((sum, i) => sum + (i.quantity || 1), 0);
+    const isBulkOrder = verifiedItems.length > 1 || totalItemUnits > 1;
+
     let shipmentData = {
       provider: 'Pos Malaysia',
       serviceCode,
       serviceName,
       weightKg: parcelWeightKg,
+      trackingNumbers: [],
       events: []
     };
 
     let posOrderCreated = false;
     let posResponseRaw = null;
+    let posApiUsed = isBulkOrder ? '/api/order/v2.1/bulk-create' : '/api/order/v2.1/create';
 
     try {
-      console.log(`[Order Creation] Invoking Pos Malaysia Order Create API (/api/order/v2.1/create) for ${orderNumber}...`);
-
-      const orderPayloadData = {
-        orderNumber,
-        customerDetails: {
-          name: customerDetails.name.trim(),
-          phone: customerDetails.phone.trim(),
-          email: (customerDetails.email || '').trim().toLowerCase()
-        },
-        shippingAddress: {
-          address: shippingAddress.address.trim(),
-          city: shippingAddress.city.trim(),
-          state: shippingAddress.state.trim(),
-          postcode: shippingAddress.postcode.trim(),
-          country: shippingAddress.country || 'Malaysia',
-          notes: (shippingAddress.notes || '').trim()
-        },
-        items: verifiedItems,
-        totalAmount,
-        paymentMethod: (paymentMethod || 'COD').toUpperCase(),
-        shipment: {
-          weightKg: parcelWeightKg
-        }
+      const baseCustomerDetails = {
+        name: customerDetails.name.trim(),
+        phone: customerDetails.phone.trim(),
+        email: (customerDetails.email || '').trim().toLowerCase()
       };
+      const baseShippingAddress = {
+        address: shippingAddress.address.trim(),
+        city: shippingAddress.city.trim(),
+        state: shippingAddress.state.trim(),
+        postcode: shippingAddress.postcode.trim(),
+        country: shippingAddress.country || 'Malaysia',
+        notes: (shippingAddress.notes || '').trim()
+      };
+      const serviceLevel = serviceCode === 'POS_LAJU_NEXTDAY' ? 'Express' : 'Standard';
+      const parcelNotes = (shippingAddress.notes || 'Handle with care - Apparel').slice(0, 200);
 
-      const posPayload = await posOrderService.buildOrderPayload(orderPayloadData, {
-        service_level: serviceCode === 'POS_LAJU_NEXTDAY' ? 'Express' : 'Standard',
-        parcel_notes: (shippingAddress.notes || 'Handle with care - Apparel').slice(0, 200),
-        pickupRequired: false
-      });
+      if (!isBulkOrder) {
+        console.log(`[Order Creation] Single-item order -> Invoking Pos Malaysia Single Create API (/api/order/v2.1/create) for ${orderNumber}...`);
 
-      console.log('====================================================');
-      console.log(`📦 [Pos Malaysia Order Create] Payload for ${orderNumber}:`);
-      console.log(JSON.stringify(posPayload, null, 2));
-      console.log('====================================================');
+        const orderPayloadData = {
+          orderNumber,
+          customerDetails: baseCustomerDetails,
+          shippingAddress: baseShippingAddress,
+          items: verifiedItems,
+          totalAmount,
+          paymentMethod: (paymentMethod || 'COD').toUpperCase(),
+          shipment: {
+            weightKg: parcelWeightKg
+          }
+        };
 
-      let posResponse;
-      try {
-        posResponse = await posClient.post('/api/order/v2.1/create', posPayload);
-      } catch (firstPosErr) {
-        const errMsg = String(firstPosErr.message || firstPosErr.response?.message || '');
-        if (/COD service is not enabled for this account/i.test(errMsg) && posPayload.added_services) {
-          console.warn(`[Order Creation] Pos Malaysia returned "${errMsg}" for account ${posPayload.account_number}. Retrying /api/order/v2.1/create without added_services COD so live consignment is still generated...`);
-          const fallbackPayload = { ...posPayload };
-          delete fallbackPayload.added_services;
-          posResponse = await posClient.post('/api/order/v2.1/create', fallbackPayload);
-        } else {
-          throw firstPosErr;
+        const posPayload = await posOrderService.buildOrderPayload(orderPayloadData, {
+          service_level: serviceLevel,
+          parcel_notes: parcelNotes,
+          pickupRequired: false
+        });
+
+        console.log('====================================================');
+        console.log(`📦 [Pos Malaysia Order Create] Payload for ${orderNumber}:`);
+        console.log(JSON.stringify(posPayload, null, 2));
+        console.log('====================================================');
+
+        let posResponse;
+        try {
+          posResponse = await posClient.post('/api/order/v2.1/create', posPayload);
+        } catch (firstPosErr) {
+          const errMsg = String(firstPosErr.message || firstPosErr.response?.message || '');
+          if (/COD service is not enabled for this account/i.test(errMsg) && posPayload.added_services) {
+            console.warn(`[Order Creation] Pos Malaysia returned "${errMsg}" for account ${posPayload.account_number}. Retrying /api/order/v2.1/create without added_services COD...`);
+            const fallbackPayload = { ...posPayload };
+            delete fallbackPayload.added_services;
+            posResponse = await posClient.post('/api/order/v2.1/create', fallbackPayload);
+          } else {
+            throw firstPosErr;
+          }
         }
+        console.log(`[Order Creation] Pos Malaysia Single API Success for ${orderNumber}:`, JSON.stringify(posResponse));
+
+        const resData = posResponse.data || posResponse;
+        const trackingNumber = resData.tracking_no || resData.consignment_no || resData.trackingNo || '';
+        const routingCode = resData.routing_code || '';
+        const trackingUrl = resData.tracking_url || (trackingNumber ? posTrackingService.getTrackingUrl(trackingNumber) : '');
+        const consignmentPdf = resData.consignment?.pdf || resData.consignment_pdf || '';
+        const posOrderNumber = resData.order_id || resData.order_number || '';
+
+        shipmentData.trackingNumber = trackingNumber;
+        shipmentData.trackingNumbers = trackingNumber ? [trackingNumber] : [];
+        shipmentData.trackingUrl = trackingUrl;
+        shipmentData.routingCode = routingCode;
+        shipmentData.consignmentPdf = consignmentPdf;
+        shipmentData.posOrderNumber = posOrderNumber;
+        shipmentData.events.push({
+          eventId: `EVT-POS-${Date.now()}`,
+          status: 'Consignment Registered',
+          location: posPayload.sender?.address?.city || 'KLANG',
+          description: trackingNumber
+            ? `Consignment note registered with Pos Malaysia API v2.1 (${trackingNumber}). Routing: ${routingCode || 'Standard'}.`
+            : 'Order registered with Pos Malaysia logistics API.',
+          timestamp: new Date(),
+          source: 'api',
+          rawPayload: resData
+        });
+
+        posOrderCreated = true;
+        posResponseRaw = resData;
+      } else {
+        console.log(`[Order Creation] Multi-item/bulk order (${verifiedItems.length} line(s), ${totalItemUnits} unit(s)) -> Invoking Pos Malaysia Bulk Create API (/api/order/v2.1/bulk-create) for ${orderNumber}...`);
+
+        const subOrders = verifiedItems.map((item, idx) => {
+          const itemWeightKg = Math.max(0.5, Number(((item.quantity || 1) * 0.75).toFixed(2)));
+          const itemTotal = Number((Number(item.subtotal || 0) + (idx === 0 ? shippingFee : 0)).toFixed(2));
+          return {
+            _id: `${orderNumber}-${idx + 1}`,
+            orderNumber: `${orderNumber}-${idx + 1}`,
+            customerDetails: baseCustomerDetails,
+            shippingAddress: baseShippingAddress,
+            items: [item],
+            totalAmount: itemTotal,
+            paymentMethod: (paymentMethod || 'COD').toUpperCase(),
+            shipment: { weightKg: itemWeightKg }
+          };
+        });
+
+        const bulkPayload = await posOrderService.buildBulkOrderPayload(subOrders, {
+          service_level: serviceLevel,
+          parcel_notes: parcelNotes,
+          pickupRequired: false
+        });
+
+        console.log('====================================================');
+        console.log(`📦 [Pos Malaysia Bulk Order Create] Payload for ${orderNumber}:`);
+        console.log(JSON.stringify(bulkPayload, null, 2));
+        console.log('====================================================');
+
+        let bulkResponse;
+        try {
+          bulkResponse = await posClient.post('/api/order/v2.1/bulk-create', bulkPayload);
+        } catch (firstBulkErr) {
+          const errMsg = String(firstBulkErr.message || firstBulkErr.response?.message || '');
+          const hasAdded = Array.isArray(bulkPayload.order) && bulkPayload.order.some(it => Array.isArray(it.added_services) && it.added_services.length > 0);
+          if (/COD service is not enabled for this account/i.test(errMsg) && hasAdded) {
+            console.warn(`[Order Creation] Pos Malaysia Bulk returned "${errMsg}". Retrying without added_services COD...`);
+            const fallbackBulk = {
+              ...bulkPayload,
+              order: bulkPayload.order.map(it => ({ ...it, added_services: [] }))
+            };
+            bulkResponse = await posClient.post('/api/order/v2.1/bulk-create', fallbackBulk);
+          } else {
+            throw firstBulkErr;
+          }
+        }
+        console.log(`[Order Creation] Pos Malaysia Bulk API Success for ${orderNumber}:`, JSON.stringify(bulkResponse));
+
+        const resData = bulkResponse.data || bulkResponse;
+        const successEntries = (resData.success && typeof resData.success === 'object')
+          ? Object.entries(resData.success)
+          : [];
+        const trackingNumbers = successEntries.map(([tn]) => tn);
+        const primaryTracking = trackingNumbers[0] || '';
+        const primaryInfo = successEntries[0]?.[1] || {};
+        const batchPdf = resData.consignment?.pdf || primaryInfo.consignment_label?.pdf || '';
+        const trackingUrl = primaryInfo.tracking_url || (primaryTracking ? posTrackingService.getTrackingUrl(primaryTracking) : '');
+
+        shipmentData.trackingNumber = primaryTracking;
+        shipmentData.trackingNumbers = trackingNumbers;
+        shipmentData.trackingUrl = trackingUrl;
+        shipmentData.routingCode = primaryInfo.routing_code || '';
+        shipmentData.consignmentPdf = batchPdf;
+        shipmentData.posOrderNumber = resData.pickup_number || '';
+        shipmentData.events.push({
+          eventId: `EVT-POS-BULK-${Date.now()}`,
+          status: 'Bulk Consignment Registered',
+          location: bulkPayload.order?.[0]?.sender?.address?.city || 'KLANG',
+          description: trackingNumbers.length > 0
+            ? `Bulk consignments registered with Pos Malaysia API v2.1 (${trackingNumbers.join(', ')}).`
+            : 'Bulk order registered with Pos Malaysia logistics API.',
+          timestamp: new Date(),
+          source: 'api',
+          rawPayload: resData
+        });
+
+        posOrderCreated = true;
+        posResponseRaw = resData;
       }
-      console.log(`[Order Creation] Pos Malaysia API Success for ${orderNumber}:`, JSON.stringify(posResponse));
-
-      const resData = posResponse.data || posResponse;
-      const trackingNumber = resData.tracking_no || resData.consignment_no || resData.trackingNo || '';
-      const routingCode = resData.routing_code || '';
-      const trackingUrl = resData.tracking_url || (trackingNumber ? posTrackingService.getTrackingUrl(trackingNumber) : '');
-      const consignmentPdf = resData.consignment?.pdf || resData.consignment_pdf || '';
-      const posOrderNumber = resData.order_id || resData.order_number || '';
-
-      shipmentData.trackingNumber = trackingNumber;
-      shipmentData.trackingUrl = trackingUrl;
-      shipmentData.routingCode = routingCode;
-      shipmentData.consignmentPdf = consignmentPdf;
-      shipmentData.posOrderNumber = posOrderNumber;
-      shipmentData.events.push({
-        eventId: `EVT-POS-${Date.now()}`,
-        status: 'Consignment Registered',
-        location: posPayload.sender?.address?.city || 'Klang Central Facility',
-        description: trackingNumber
-          ? `Consignment note registered with Pos Malaysia API v2.1 (${trackingNumber}). Routing: ${routingCode || 'Standard'}.`
-          : 'Order registered with Pos Malaysia logistics API.',
-        timestamp: new Date(),
-        source: 'api',
-        rawPayload: resData
-      });
-
-      posOrderCreated = true;
-      posResponseRaw = resData;
     } catch (courierErr) {
       console.warn(`[Order Creation] Pos Malaysia API call failed/skipped:`, courierErr.message);
       if (courierErr.response) {
@@ -357,6 +457,14 @@ const createOrder = async (req, res) => {
       items: verifiedItems,
       subtotal: calculatedSubtotal,
       shippingFee,
+      deliveryBreakdown: {
+        freeDeliveryThreshold: deliveryCalc.freeDeliveryThreshold,
+        baseDeliveryCharge: deliveryCalc.baseDeliveryCharge,
+        freeDeliveryDiscount: deliveryCalc.freeDeliveryDiscount,
+        finalDeliveryCharge: deliveryCalc.deliveryCharge,
+        isFreeDeliveryThresholdMet: deliveryCalc.isFreeDeliveryThresholdMet,
+        productCharges: deliveryCalc.productCharges
+      },
       totalAmount,
       currency: 'MYR',
       paymentMethod: paymentMethod || 'COD',
@@ -378,14 +486,46 @@ const createOrder = async (req, res) => {
 
     const savedOrder = await newOrder.save();
 
-    // If customer is authenticated, update their total orders and spent amount
+    // If customer is authenticated, update order stats and save their shipping address on first order
+    let addressSavedToProfile = false;
     if (req.user && req.user._id) {
       try {
-        await Customer.findByIdAndUpdate(req.user._id, {
-          $inc: { totalOrders: 1, totalSpent: totalAmount }
-        });
+        const customer = await Customer.findById(req.user._id);
+        if (customer) {
+          customer.totalOrders = (customer.totalOrders || 0) + 1;
+          customer.totalSpent = Number(((customer.totalSpent || 0) + totalAmount).toFixed(2));
+
+          if (!customer.phone && customerDetails.phone) {
+            customer.phone = customerDetails.phone.trim();
+          }
+
+          const hasSavedAddress = Array.isArray(customer.addresses) &&
+            customer.addresses.some(a => a && a.address && a.address.trim().length > 0);
+
+          if (!hasSavedAddress && shippingAddress.address && shippingAddress.address.trim()) {
+            const firstAddress = {
+              fullName: (customerDetails.name || customer.name || '').trim(),
+              phone: (customerDetails.phone || customer.phone || '').trim(),
+              address: shippingAddress.address.trim(),
+              city: (shippingAddress.city || '').trim(),
+              state: (shippingAddress.state || 'Selangor').trim(),
+              postcode: (shippingAddress.postcode || '').trim(),
+              country: (shippingAddress.country || 'Malaysia').trim(),
+              isDefault: true
+            };
+
+            if (Array.isArray(customer.addresses) && customer.addresses.length > 0) {
+              customer.addresses[0] = firstAddress;
+            } else {
+              customer.addresses = [firstAddress];
+            }
+            addressSavedToProfile = true;
+          }
+
+          await customer.save({ validateBeforeSave: false });
+        }
       } catch (custErr) {
-        console.warn('[Order Creation] Could not update customer order statistics:', custErr.message);
+        console.warn('[Order Creation] Could not update customer profile/address:', custErr.message);
       }
     }
 
@@ -408,14 +548,20 @@ const createOrder = async (req, res) => {
         ? 'Order created and registered with Pos Malaysia successfully!'
         : 'Order created successfully! Cash on Delivery registered.',
       order: savedOrder,
+      addressSavedToProfile,
       posMalaysia: posOrderCreated ? {
         status: 'SUCCESS',
+        apiUsed: posApiUsed,
+        isBulkOrder,
         trackingNumber: shipmentData.trackingNumber,
+        trackingNumbers: shipmentData.trackingNumbers,
         routingCode: shipmentData.routingCode,
         consignmentPdf: shipmentData.consignmentPdf,
         trackingUrl: shipmentData.trackingUrl
       } : {
         status: 'PENDING_SYNC',
+        apiUsed: posApiUsed,
+        isBulkOrder,
         trackingNumber: shipmentData.trackingNumber
       }
     });
@@ -545,6 +691,7 @@ const trackOrder = async (req, res) => {
     const order = await Order.findOne({
       $or: [
         { 'shipment.trackingNumber': cleanId },
+        { 'shipment.trackingNumbers': cleanId },
         { orderNumber: cleanId.toUpperCase() },
         ...(cleanId.match(/^[0-9a-fA-F]{24}$/) ? [{ _id: cleanId }] : [])
       ]

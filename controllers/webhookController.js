@@ -61,7 +61,7 @@ const handlePosMalaysiaWebhook = async (req, res) => {
       // Find order in MongoDB
       const order = await Order.findOne({
         $or: [
-          ...(trackingNumber ? [{ 'shipment.trackingNumber': trackingNumber }] : []),
+          ...(trackingNumber ? [{ 'shipment.trackingNumber': trackingNumber }, { 'shipment.trackingNumbers': trackingNumber }] : []),
           ...(orderRef ? [{ orderNumber: orderRef.toUpperCase() }] : [])
         ]
       });

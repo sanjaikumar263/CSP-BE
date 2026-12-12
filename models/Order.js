@@ -199,6 +199,21 @@ const orderSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Shipping fee must be non-negative']
     },
+    deliveryBreakdown: {
+      freeDeliveryThreshold: { type: Number, default: 150 },
+      baseDeliveryCharge: { type: Number, default: 0 },
+      freeDeliveryDiscount: { type: Number, default: 0 },
+      finalDeliveryCharge: { type: Number, default: 0 },
+      isFreeDeliveryThresholdMet: { type: Boolean, default: false },
+      productCharges: [
+        {
+          productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+          productName: { type: String, default: '' },
+          deliveryType: { type: String, enum: ['free', 'paid'], default: 'free' },
+          deliveryCharge: { type: Number, default: 0 }
+        }
+      ]
+    },
     totalAmount: {
       type: Number,
       required: [true, 'Total amount is required'],
@@ -269,6 +284,10 @@ const orderSchema = new mongoose.Schema(
         trim: true,
         sparse: true,
         index: true
+      },
+      trackingNumbers: {
+        type: [String],
+        default: []
       },
       trackingUrl: {
         type: String,

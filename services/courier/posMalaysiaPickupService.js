@@ -301,9 +301,14 @@ class PosMalaysiaPickupService {
     if (Array.isArray(orderIds) && orderIds.length > 0) {
       matchedOrders = await Order.find({ _id: { $in: orderIds } });
       for (const ord of matchedOrders) {
-        const tn = ord.shipment?.trackingNumber;
-        if (tn && !targetConsignments.includes(tn)) {
-          targetConsignments.push(tn);
+        const listForOrder = [
+          ord.shipment?.trackingNumber,
+          ...(Array.isArray(ord.shipment?.trackingNumbers) ? ord.shipment.trackingNumbers : [])
+        ].filter(Boolean);
+        for (const tn of listForOrder) {
+          if (!targetConsignments.includes(tn)) {
+            targetConsignments.push(tn);
+          }
         }
       }
     }
@@ -311,7 +316,10 @@ class PosMalaysiaPickupService {
     // Also look up orders by tracking numbers if orderIds wasn't specified
     if (matchedOrders.length === 0 && targetConsignments.length > 0) {
       matchedOrders = await Order.find({
-        'shipment.trackingNumber': { $in: targetConsignments }
+        $or: [
+          { 'shipment.trackingNumber': { $in: targetConsignments } },
+          { 'shipment.trackingNumbers': { $in: targetConsignments } }
+        ]
       });
     }
 
