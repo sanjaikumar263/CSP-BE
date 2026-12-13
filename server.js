@@ -11,6 +11,12 @@ const authRoutes = require('./routes/authRoutes');
 const bannerRoutes = require('./routes/bannerRoutes');
 const offerRoutes = require('./routes/offerRoutes');
 const storeInfoRoutes = require('./routes/storeInfoRoutes');
+const orderRoutes = require('./routes/orderRoutes');
+const adminOrderRoutes = require('./routes/adminOrderRoutes');
+const courierRoutes = require('./routes/courierRoutes');
+const webhookRoutes = require('./routes/webhookRoutes');
+const Admin = require('./models/Admin');
+const Customer = require('./models/Customer');
 const User = require('./models/User');
 const Banner = require('./models/Banner');
 const Offer = require('./models/Offer');
@@ -71,37 +77,71 @@ const defaultOffers = [
 // Connect to MongoDB & ensure default data exists
 connectDB().then(async () => {
   try {
-    // 1. Ensure default admin user exists
-    const adminCount = await User.countDocuments({ role: 'admin' });
+    // 1. Ensure default admin user exists in Admin Schema
+    const adminCount = await Admin.countDocuments();
     if (adminCount === 0) {
-      await User.create({
-        name: 'Radhika Menon',
-        email: 'admin@csp.com',
-        password: 'cspadmin@123',
-        role: 'admin'
-      });
-      console.log('🔑 Auto-created default admin user (admin@csp.com / cspadmin@123)');
+      // Check if existing admin in legacy User collection can be migrated
+      const legacyAdmin = await User.findOne({ role: 'admin' });
+      if (legacyAdmin) {
+        await Admin.create({
+          _id: legacyAdmin._id,
+          name: legacyAdmin.name,
+          email: legacyAdmin.email,
+          password: legacyAdmin.password,
+          role: legacyAdmin.role || 'admin',
+          phone: legacyAdmin.phone || ''
+        });
+        console.log('🔑 Migrated existing admin from User to Admin collection');
+      } else {
+        await Admin.create({
+          name: 'Radhika Menon',
+          email: 'admin@csp.com',
+          password: 'cspadmin@123',
+          role: 'admin'
+        });
+        console.log('🔑 Auto-created default admin user in Admin collection (admin@csp.com / cspadmin@123)');
+      }
+    }
+
+    // 2. Ensure customer migration from legacy User collection if needed
+    const customerCount = await Customer.countDocuments();
+    if (customerCount === 0) {
+      const legacyCustomers = await User.find({ role: 'customer' });
+      if (legacyCustomers.length > 0) {
+        for (const lc of legacyCustomers) {
+          await Customer.create({
+            _id: lc._id,
+            name: lc.name,
+            email: lc.email,
+            password: lc.password,
+            phone: lc.phone || '',
+            addresses: lc.addresses || [],
+            role: 'customer'
+          });
+        }
+        console.log(`✨ Migrated ${legacyCustomers.length} customer accounts to Customer collection`);
+      }
     }
 
     // 2. Ensure default hero banners exist
     const bannerCount = await Banner.countDocuments({});
     if (bannerCount === 0) {
       await Banner.insertMany(defaultBanners);
-      console.log('?? Auto-seeded default Hero Banners into MongoDB');
+      console.log('✨ Auto-seeded default Hero Banners into MongoDB');
     }
 
     // 3. Ensure default promotional offers exist
     const offerCount = await Offer.countDocuments({});
     if (offerCount === 0) {
       await Offer.insertMany(defaultOffers);
-      console.log('??? Auto-seeded default Promotional Offers into MongoDB');
+      console.log('🎁 Auto-seeded default Promotional Offers into MongoDB');
     }
 
     // 4. Ensure default store & about info document exists
     const storeInfoCount = await StoreInfo.countDocuments({});
     if (storeInfoCount === 0) {
       await StoreInfo.create({});
-      console.log('?? Auto-seeded default Store Info & About Us content into MongoDB');
+      console.log('🏪 Auto-seeded default Store Info & About Us content into MongoDB');
     }
   } catch (err) {
     console.error('Failed auto-seeding defaults:', err.message);
@@ -115,6 +155,7 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
 // Persistent image serving: serve from local disk cache, or fetch from MongoDB if container wiped
 app.use('/uploads', express.static(path.join(__dirname, 'public/uploads'), {
   maxAge: '1y',
@@ -136,6 +177,10 @@ app.use('/api/upload', uploadRoutes);
 app.use('/api/banners', bannerRoutes);
 app.use('/api/offers', offerRoutes);
 app.use('/api/store-info', storeInfoRoutes);
+app.use('/api/orders', orderRoutes);
+app.use('/api/admin/orders', adminOrderRoutes);
+app.use('/api/admin/courier', courierRoutes);
+app.use('/api/webhooks', webhookRoutes);
 
 // Health Check Endpoint
 app.get('/api/health', (req, res) => {
@@ -164,22 +209,26 @@ const DEFAULT_PORT = process.env.PORT || 5000;
 const startServer = (port) => {
   const server = app.listen(port, () => {
     console.log(`=================================================`);
-    console.log(`?? Clothing Shop Backend Server Running!`);
-    console.log(`?? Banners API: http://localhost:${port}/api/banners`);
-    console.log(`??? Offers API: http://localhost:${port}/api/offers`);
-    console.log(`?? Store Info API: http://localhost:${port}/api/store-info`);
-    console.log(`?? Auth API: http://localhost:${port}/api/auth/login`);
-    console.log(`?? API Base URL: http://localhost:${port}/api/products`);
-    console.log(`?? Health Check: http://localhost:${port}/api/health`);
+    console.log(`🚀 Clothing Shop Backend Server Running!`);
+    console.log(`📦 Orders API: http://localhost:${port}/api/orders`);
+    console.log(`🛡️ Admin Orders API: http://localhost:${port}/api/admin/orders`);
+    console.log(`🚚 Courier API: http://localhost:${port}/api/admin/courier/test-auth`);
+    console.log(`📡 Webhook API: http://localhost:${port}/api/webhooks/pos-malaysia/tracking`);
+    console.log(`🖼️ Banners API: http://localhost:${port}/api/banners`);
+    console.log(`🎁 Offers API: http://localhost:${port}/api/offers`);
+    console.log(`🏪 Store Info API: http://localhost:${port}/api/store-info`);
+    console.log(`🔑 Auth API: http://localhost:${port}/api/auth/login`);
+    console.log(`🛍️ Products Base URL: http://localhost:${port}/api/products`);
+    console.log(`❤️ Health Check: http://localhost:${port}/api/health`);
     console.log(`=================================================`);
   });
 
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
-      console.warn(`?? Port ${port} is in use. Trying port ${Number(port) + 1}...`);
+      console.warn(`⚠️ Port ${port} is in use. Trying port ${Number(port) + 1}...`);
       startServer(Number(port) + 1);
     } else {
-      console.error('? Server error:', err);
+      console.error('❌ Server error:', err);
     }
   });
 };

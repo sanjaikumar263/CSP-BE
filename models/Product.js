@@ -161,6 +161,17 @@ const productSchema = new mongoose.Schema(
     sizeChart: {
       type: mongoose.Schema.Types.Mixed,
       default: null
+    },
+    deliveryType: {
+      type: String,
+      enum: ['free', 'paid'],
+      default: 'free',
+      trim: true
+    },
+    deliveryCharge: {
+      type: Number,
+      default: 0,
+      min: [0, 'Delivery charge must be non-negative']
     }
   },
   {
@@ -226,6 +237,14 @@ productSchema.pre('save', function (next) {
   if (Array.isArray(this.variants) && this.variants.length > 0) {
     this.stockQuantity = this.variants.reduce((sum, v) => sum + (parseInt(v.stockQuantity, 10) || 0), 0);
     this.inStock = this.stockQuantity > 0;
+  }
+
+  // Normalize delivery charge when Free Delivery is selected
+  if (!this.deliveryType || this.deliveryType === 'free') {
+    this.deliveryType = 'free';
+    this.deliveryCharge = 0;
+  } else {
+    this.deliveryCharge = Math.max(0, Number(Number(this.deliveryCharge || 0).toFixed(2)));
   }
 
   next();

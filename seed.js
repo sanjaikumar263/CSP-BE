@@ -2,7 +2,8 @@ const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 const connectDB = require('./config/db');
 const Product = require('./models/Product');
-const User = require('./models/User');
+const Admin = require('./models/Admin');
+const Customer = require('./models/Customer');
 
 dotenv.config();
 
@@ -19,18 +20,18 @@ const seedDB = async () => {
     const createdProducts = await Product.insertMany(sampleProducts);
     console.log(`✨ Seeded ${createdProducts.length} products into MongoDB successfully!`);
 
-    // 2. Seed Default Admin User
-    const existingAdmin = await User.findOne({ email: 'admin@csp.com' });
+    // 2. Seed Default Admin User into Admin Schema
+    const existingAdmin = await Admin.findOne({ email: 'admin@csp.com' });
     if (!existingAdmin) {
-      await User.create({
+      await Admin.create({
         name: 'Radhika Menon',
         email: 'admin@csp.com',
         password: 'cspadmin@123',
         role: 'admin'
       });
-      console.log('🔑 Seeded Default Admin User: admin@csp.com / cspadmin@123');
+      console.log('🔑 Seeded Default Admin User into Admin schema: admin@csp.com / cspadmin@123');
     } else {
-      console.log('ℹ️ Admin user admin@csp.com already exists.');
+      console.log('ℹ️ Admin user admin@csp.com already exists in Admin schema.');
     }
 
     process.exit(0);

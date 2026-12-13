@@ -1,4 +1,6 @@
 const jwt = require('jsonwebtoken');
+const Admin = require('../models/Admin');
+const Customer = require('../models/Customer');
 const User = require('../models/User');
 
 const protect = async (req, res, next) => {
@@ -15,15 +17,49 @@ const protect = async (req, res, next) => {
       // Verify token
       const decoded = jwt.verify(token, process.env.JWT_SECRET || 'clothing_shop_admin_secret_key_2026');
 
-      // Fetch user from database excluding password
-      req.user = await User.findById(decoded.id).select('-password');
+      let user = null;
 
-      if (!req.user) {
+      // 1. Identify schema by token payload metadata
+      if (
+        decoded.userType === 'admin' ||
+        ['admin', 'staff', 'superadmin'].includes(decoded.role)
+      ) {
+        user = await Admin.findById(decoded.id).select('-password');
+      } else if (
+        decoded.userType === 'customer' ||
+        decoded.role === 'customer'
+      ) {
+        user = await Customer.findById(decoded.id).select('-password');
+      }
+
+      // 2. Fallbacks if role/userType was omitted in legacy token
+      if (!user) {
+        user = await Admin.findById(decoded.id).select('-password');
+      }
+      if (!user) {
+        user = await Customer.findById(decoded.id).select('-password');
+      }
+      if (!user) {
+        user = await User.findById(decoded.id).select('-password');
+      }
+
+      if (!user) {
         return res.status(401).json({
           success: false,
-          message: 'Not authorized, user not found'
+          message: 'Not authorized, user account not found'
         });
       }
+
+      // Check if account is active (for admin/customer status)
+      if (user.isActive === false || user.status === 'blocked') {
+        return res.status(403).json({
+          success: false,
+          message: 'Account has been deactivated or suspended.'
+        });
+      }
+
+      req.user = user;
+      req.userType = user.role === 'customer' ? 'customer' : 'admin';
 
       next();
     } catch (error) {
@@ -44,14 +80,31 @@ const protect = async (req, res, next) => {
 };
 
 const adminOnly = (req, res, next) => {
-  if (req.user && req.user.role === 'admin') {
+  if (
+    req.user &&
+    (req.user.role === 'admin' ||
+      req.user.role === 'superadmin' ||
+      req.user.role === 'staff')
+  ) {
     next();
   } else {
     res.status(403).json({
       success: false,
-      message: 'Access denied: Admin role required'
+      message: 'Access denied: Admin credentials required'
     });
   }
 };
 
-module.exports = { protect, adminOnly };
+const customerOnly = (req, res, next) => {
+  if (req.user && req.user.role === 'customer') {
+    next();
+  } else {
+    res.status(403).json({
+      success: false,
+      message: 'Access denied: Customer account required'
+    });
+  }
+};
+
+module.exports = { protect, adminOnly, customerOnly };
+

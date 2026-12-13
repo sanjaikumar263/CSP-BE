@@ -1,3 +1,5 @@
+// NOTE: For separated schemas, use models/Customer.js and models/Admin.js.
+// This legacy User model is retained for seamless backward compatibility and migration.
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
@@ -13,7 +15,13 @@ const userSchema = new mongoose.Schema(
       required: [true, 'Email is required'],
       unique: true,
       lowercase: true,
-      trim: true
+      trim: true,
+      index: true
+    },
+    phone: {
+      type: String,
+      trim: true,
+      default: ''
     },
     password: {
       type: String,
@@ -22,9 +30,19 @@ const userSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ['admin', 'staff'],
-      default: 'admin'
-    }
+      enum: ['admin', 'staff', 'customer'],
+      default: 'customer'
+    },
+    addresses: [
+      {
+        address: String,
+        city: String,
+        state: String,
+        postcode: String,
+        country: { type: String, default: 'Malaysia' },
+        isDefault: { type: Boolean, default: false }
+      }
+    ]
   },
   {
     timestamps: true

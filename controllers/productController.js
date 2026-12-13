@@ -1,4 +1,5 @@
 const Product = require('../models/Product');
+const { normalizeProductDeliveryConfig } = require('../utils/deliveryHelper');
 
 // Helper to determine active base URL
 const getBaseUrl = (req) => {
@@ -45,6 +46,8 @@ const normalizeProduct = (product, baseUrl) => {
       image: v.image ? normalizeImageUrl(v.image, baseUrl) : ''
     }));
   }
+  p.deliveryType = p.deliveryType === 'paid' ? 'paid' : 'free';
+  p.deliveryCharge = p.deliveryType === 'paid' ? Number(Number(p.deliveryCharge || 0).toFixed(2)) : 0;
   return p;
 };
 
@@ -91,13 +94,23 @@ const createProduct = async (req, res) => {
       gender,
       isNewProduct,
       isFeatured,
-      sizeChart
+      sizeChart,
+      deliveryType,
+      deliveryCharge
     } = req.body;
 
     if (!name || price === undefined) {
       return res.status(400).json({
         success: false,
         message: 'Please provide both product name and price.'
+      });
+    }
+
+    const deliveryCheck = normalizeProductDeliveryConfig({ deliveryType, deliveryCharge });
+    if (!deliveryCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: deliveryCheck.error
       });
     }
 
@@ -202,7 +215,9 @@ const createProduct = async (req, res) => {
       gender: normalizeGender(gender),
       isNewProduct: Boolean(isNewProduct),
       isFeatured: Boolean(isFeatured),
-      sizeChart: sizeChart || null
+      sizeChart: sizeChart || null,
+      deliveryType: deliveryCheck.deliveryType,
+      deliveryCharge: deliveryCheck.deliveryCharge
     });
 
     const createdProduct = await product.save();
@@ -350,7 +365,23 @@ const updateProduct = async (req, res) => {
   try {
     const updateData = { ...req.body };
     if (req.body.gender) {
-      req.body.gender = normalizeGender(req.body.gender);
+      updateData.gender = normalizeGender(req.body.gender);
+    }
+
+    // Validate & normalize delivery configuration if provided
+    if (updateData.deliveryType !== undefined || updateData.deliveryCharge !== undefined) {
+      const deliveryCheck = normalizeProductDeliveryConfig({
+        deliveryType: updateData.deliveryType !== undefined ? updateData.deliveryType : (Number(updateData.deliveryCharge) > 0 ? 'paid' : 'free'),
+        deliveryCharge: updateData.deliveryCharge
+      });
+      if (!deliveryCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          message: deliveryCheck.error
+        });
+      }
+      updateData.deliveryType = deliveryCheck.deliveryType;
+      updateData.deliveryCharge = deliveryCheck.deliveryCharge;
     }
     // Format colors if provided
     if (updateData.colors) {
