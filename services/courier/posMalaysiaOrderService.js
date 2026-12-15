@@ -110,19 +110,28 @@ class PosMalaysiaOrderService {
       }
     };
 
+    const firstItemParcel = (order.items && order.items[0] && order.items[0].parcelDetails) || {};
+    const orderParcel = order.parcelDetails || firstItemParcel || {};
+
     const parcelItems = (order.items && order.items.length > 0)
-      ? order.items.map(it => ({
-          item_description: it.productName ? it.productName.slice(0, 100) : 'Silk Apparel / Garments',
-          quantity: Number(it.quantity) || 1,
-          hscode: it.hscode || '010290',
-          notes: it.selectedSize ? `Size: ${it.selectedSize}, Color: ${it.selectedColor || 'Default'}` : '',
-          value: Number(it.subtotal || (it.unitPrice * it.quantity) || 0)
-        }))
+      ? order.items.map(it => {
+          const itemParcel = it.parcelDetails || {};
+          const itemNotes = it.notes !== undefined
+            ? it.notes
+            : (it.selectedSize ? `Size: ${it.selectedSize}${it.selectedColor ? `, Color: ${it.selectedColor}` : ''}` : '');
+          return {
+            item_description: it.productName ? it.productName.slice(0, 100) : 'Silk Apparel / Garments',
+            quantity: Number(it.quantity) || 1,
+            hscode: it.hscode !== undefined ? String(it.hscode) : (itemParcel.hscode !== undefined ? String(itemParcel.hscode) : ''),
+            notes: itemNotes,
+            value: Number(it.subtotal || (it.unitPrice * it.quantity) || 0)
+          };
+        })
       : [
           {
             item_description: 'Silk Garments',
             quantity: 1,
-            hscode: '010290',
+            hscode: '',
             notes: '',
             value: Number(order.totalAmount || 0)
           }
@@ -130,15 +139,38 @@ class PosMalaysiaOrderService {
 
     const totalItemCount = parcelItems.reduce((acc, it) => acc + it.quantity, 0);
 
+    const computedWeight = Number(
+      options.weight ||
+      orderParcel.weight ||
+      order.shipment?.weightKg ||
+      1
+    );
+    const computedLength = Number(options.length || orderParcel.length || 20);
+    const computedWidth = Number(options.width || orderParcel.width || 15);
+    const computedHeight = Number(options.height || orderParcel.height || 10);
+    const computedParcelNotes = (
+      options.parcel_notes ||
+      shipping.notes ||
+      orderParcel.parcelNotes ||
+      orderParcel.parcel_notes ||
+      'Handle with care'
+    ).slice(0, 200);
+    const computedItemCategory = String(
+      options.item_category_details ||
+      orderParcel.itemCategoryDetails ||
+      orderParcel.item_category_details ||
+      '02'
+    );
+
     const parcelDetails = [
       {
-        weight: Number(options.weight || order.shipment?.weightKg || 1),
-        length: Number(options.length || 30),
-        width: Number(options.width || 50),
-        height: Number(options.height || 40),
+        weight: computedWeight,
+        length: computedLength,
+        width: computedWidth,
+        height: computedHeight,
         item_count: totalItemCount,
-        parcel_notes: (options.parcel_notes || shipping.notes || 'Handle with care - Chennai Silk Palace').slice(0, 200),
-        item_category_details: options.item_category_details || '02',
+        parcel_notes: computedParcelNotes,
+        item_category_details: computedItemCategory,
         details: parcelItems
       }
     ];

@@ -172,7 +172,53 @@ const productSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: [0, 'Delivery charge must be non-negative']
-    }
+    },
+    parcelDetails: {
+      weight: {
+        type: Number,
+        default: 1,
+        min: [0.01, 'Parcel weight must be greater than 0']
+      },
+      length: {
+        type: Number,
+        default: 20,
+        min: [1, 'Parcel length must be at least 1 cm']
+      },
+      width: {
+        type: Number,
+        default: 15,
+        min: [1, 'Parcel width must be at least 1 cm']
+      },
+      height: {
+        type: Number,
+        default: 10,
+        min: [1, 'Parcel height must be at least 1 cm']
+      },
+      parcelNotes: {
+        type: String,
+        trim: true,
+        default: 'Handle with care'
+      },
+      itemCategoryDetails: {
+        type: String,
+        trim: true,
+        default: '02'
+      },
+      hscode: {
+        type: String,
+        trim: true,
+        default: ''
+      }
+    },
+    sizeParcelDetails: [
+      {
+        size: { type: String, trim: true },
+        weight: { type: Number, default: null, min: [0.01, 'Parcel weight must be greater than 0'] },
+        length: { type: Number, default: null, min: [1, 'Parcel length must be at least 1 cm'] },
+        width: { type: Number, default: null, min: [1, 'Parcel width must be at least 1 cm'] },
+        height: { type: Number, default: null, min: [1, 'Parcel height must be at least 1 cm'] }
+      }
+    ]
   },
   {
     timestamps: true

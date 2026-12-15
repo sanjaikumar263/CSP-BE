@@ -171,6 +171,31 @@ const createOrder = async (req, res) => {
       // Image snapshot
       const itemImg = item.image || item.productImage || product.image || (Array.isArray(product.images) && product.images[0]) || '';
 
+      const prodParcel = product.parcelDetails || {};
+      const matchedSizeParcel = (selSize && Array.isArray(product.sizeParcelDetails))
+        ? product.sizeParcelDetails.find(
+            sp => sp && sp.size && sp.size.trim().toLowerCase() === selSize.toLowerCase()
+          )
+        : null;
+
+      const itemParcelDetails = {
+        weight: Number(matchedSizeParcel?.weight) > 0
+          ? Number(matchedSizeParcel.weight)
+          : (Number(prodParcel.weight) > 0 ? Number(prodParcel.weight) : 1),
+        length: Number(matchedSizeParcel?.length) > 0
+          ? Number(matchedSizeParcel.length)
+          : (Number(prodParcel.length) > 0 ? Number(prodParcel.length) : 20),
+        width: Number(matchedSizeParcel?.width) > 0
+          ? Number(matchedSizeParcel.width)
+          : (Number(prodParcel.width) > 0 ? Number(prodParcel.width) : 15),
+        height: Number(matchedSizeParcel?.height) > 0
+          ? Number(matchedSizeParcel.height)
+          : (Number(prodParcel.height) > 0 ? Number(prodParcel.height) : 10),
+        parcelNotes: (prodParcel.parcelNotes || 'Handle with care').trim(),
+        itemCategoryDetails: (prodParcel.itemCategoryDetails || '02').trim(),
+        hscode: (prodParcel.hscode || '').trim()
+      };
+
       verifiedItems.push({
         productId: product._id,
         productName: product.name,
@@ -181,7 +206,9 @@ const createOrder = async (req, res) => {
         sku: item.sku || (matchedVariant && matchedVariant.sku) || product.sku || '',
         quantity: qty,
         unitPrice: unitPrice,
-        subtotal: itemSubtotal
+        subtotal: itemSubtotal,
+        hscode: itemParcelDetails.hscode,
+        parcelDetails: itemParcelDetails
       });
 
       deliveryCalcItems.push({
@@ -221,14 +248,17 @@ const createOrder = async (req, res) => {
     const shippingFee = deliveryCalc.deliveryCharge;
     const totalAmount = deliveryCalc.grandTotal;
 
-    // 7. Deduct inventory safely across all verified products
-    for (const prod of productsToUpdate) {
-      await prod.save();
-    }
-
-    // 8. Generate Order Number
+    // 7. Generate Order Number & total parcel weight from product parcelDetails
+    // (Inventory is deducted only AFTER Pos Malaysia Order Create succeeds)
     const orderNumber = generateOrderNumber();
-    const parcelWeightKg = Math.max(0.8, verifiedItems.reduce((sum, i) => sum + (i.quantity * 0.75), 0));
+    const parcelWeightKg = Math.max(
+      0.1,
+      Number(
+        verifiedItems
+          .reduce((sum, i) => sum + ((Number(i.parcelDetails?.weight) || 1) * (i.quantity || 1)), 0)
+          .toFixed(2)
+      )
+    );
 
     // =========================================================================
     // STEP 1: Call Pos Malaysia Order Create API (Single vs Bulk)
@@ -266,11 +296,12 @@ const createOrder = async (req, res) => {
         notes: (shippingAddress.notes || '').trim()
       };
       const serviceLevel = serviceCode === 'POS_LAJU_NEXTDAY' ? 'Express' : 'Standard';
-      const parcelNotes = (shippingAddress.notes || 'Handle with care - Apparel').slice(0, 200);
+      const customShippingNotes = (shippingAddress.notes || '').trim();
 
       if (!isBulkOrder) {
         console.log(`[Order Creation] Single-item order -> Invoking Pos Malaysia Single Create API (/api/order/v2.1/create) for ${orderNumber}...`);
 
+        const primaryParcel = verifiedItems[0]?.parcelDetails || {};
         const orderPayloadData = {
           orderNumber,
           customerDetails: baseCustomerDetails,
@@ -278,6 +309,14 @@ const createOrder = async (req, res) => {
           items: verifiedItems,
           totalAmount,
           paymentMethod: (paymentMethod || 'COD').toUpperCase(),
+          parcelDetails: {
+            weight: parcelWeightKg,
+            length: Number(primaryParcel.length) || 20,
+            width: Number(primaryParcel.width) || 15,
+            height: Number(primaryParcel.height) || 10,
+            parcelNotes: customShippingNotes || primaryParcel.parcelNotes || 'Handle with care',
+            itemCategoryDetails: primaryParcel.itemCategoryDetails || '02'
+          },
           shipment: {
             weightKg: parcelWeightKg
           }
@@ -285,7 +324,7 @@ const createOrder = async (req, res) => {
 
         const posPayload = await posOrderService.buildOrderPayload(orderPayloadData, {
           service_level: serviceLevel,
-          parcel_notes: parcelNotes,
+          ...(customShippingNotes ? { parcel_notes: customShippingNotes } : {}),
           pickupRequired: false
         });
 
@@ -317,6 +356,10 @@ const createOrder = async (req, res) => {
         const consignmentPdf = resData.consignment?.pdf || resData.consignment_pdf || '';
         const posOrderNumber = resData.order_id || resData.order_number || '';
 
+        if (!trackingNumber) {
+          throw new Error(`Pos Malaysia did not return a tracking number. Response: ${JSON.stringify(resData)}`);
+        }
+
         shipmentData.trackingNumber = trackingNumber;
         shipmentData.trackingNumbers = trackingNumber ? [trackingNumber] : [];
         shipmentData.trackingUrl = trackingUrl;
@@ -341,7 +384,8 @@ const createOrder = async (req, res) => {
         console.log(`[Order Creation] Multi-item/bulk order (${verifiedItems.length} line(s), ${totalItemUnits} unit(s)) -> Invoking Pos Malaysia Bulk Create API (/api/order/v2.1/bulk-create) for ${orderNumber}...`);
 
         const subOrders = verifiedItems.map((item, idx) => {
-          const itemWeightKg = Math.max(0.5, Number(((item.quantity || 1) * 0.75).toFixed(2)));
+          const itemPd = item.parcelDetails || {};
+          const itemWeightKg = Math.max(0.1, Number(((Number(itemPd.weight) || 1) * (item.quantity || 1)).toFixed(2)));
           const itemTotal = Number((Number(item.subtotal || 0) + (idx === 0 ? shippingFee : 0)).toFixed(2));
           return {
             _id: `${orderNumber}-${idx + 1}`,
@@ -351,13 +395,21 @@ const createOrder = async (req, res) => {
             items: [item],
             totalAmount: itemTotal,
             paymentMethod: (paymentMethod || 'COD').toUpperCase(),
+            parcelDetails: {
+              weight: itemWeightKg,
+              length: Number(itemPd.length) || 20,
+              width: Number(itemPd.width) || 15,
+              height: Number(itemPd.height) || 10,
+              parcelNotes: customShippingNotes || itemPd.parcelNotes || 'Handle with care',
+              itemCategoryDetails: itemPd.itemCategoryDetails || '02'
+            },
             shipment: { weightKg: itemWeightKg }
           };
         });
 
         const bulkPayload = await posOrderService.buildBulkOrderPayload(subOrders, {
           service_level: serviceLevel,
-          parcel_notes: parcelNotes,
+          ...(customShippingNotes ? { parcel_notes: customShippingNotes } : {}),
           pickupRequired: false
         });
 
@@ -395,6 +447,10 @@ const createOrder = async (req, res) => {
         const batchPdf = resData.consignment?.pdf || primaryInfo.consignment_label?.pdf || '';
         const trackingUrl = primaryInfo.tracking_url || (primaryTracking ? posTrackingService.getTrackingUrl(primaryTracking) : '');
 
+        if (trackingNumbers.length === 0) {
+          throw new Error(`Pos Malaysia Bulk Create returned no tracking numbers. Response: ${JSON.stringify(resData)}`);
+        }
+
         shipmentData.trackingNumber = primaryTracking;
         shipmentData.trackingNumbers = trackingNumbers;
         shipmentData.trackingUrl = trackingUrl;
@@ -417,22 +473,38 @@ const createOrder = async (req, res) => {
         posResponseRaw = resData;
       }
     } catch (courierErr) {
-      console.warn(`[Order Creation] Pos Malaysia API call failed/skipped:`, courierErr.message);
+      console.error(`[Order Creation] Pos Malaysia API call failed (${posApiUsed}):`, courierErr.message);
       if (courierErr.response) {
-        console.warn(`[Order Creation] Pos Malaysia Response Details:`, JSON.stringify(courierErr.response));
+        console.error(`[Order Creation] Pos Malaysia Response Details:`, JSON.stringify(courierErr.response));
       }
-      // Graceful fallback: Ensure customer order is not lost if courier sandbox has intermittent downtime
-      const fallbackTrackingNumber = `ER${Math.floor(100000000 + Math.random() * 900000000)}MY`;
-      shipmentData.trackingNumber = fallbackTrackingNumber;
-      shipmentData.trackingUrl = posTrackingService.getTrackingUrl(fallbackTrackingNumber);
-      shipmentData.events.push({
-        eventId: `EVT-INIT-${Date.now()}`,
-        status: 'Manifest Created',
-        location: 'Klang Central Warehouse',
-        description: `Order registered in application. Consignment: ${fallbackTrackingNumber}. (Pos Malaysia sync pending)`,
-        timestamp: new Date(),
-        source: 'system'
+
+      const errStatus =
+        courierErr.statusCode && courierErr.statusCode >= 400 && courierErr.statusCode < 600
+          ? courierErr.statusCode
+          : 502;
+
+      const detailedError =
+        (courierErr.response && typeof courierErr.response === 'object'
+          ? (courierErr.response.Exception ||
+              courierErr.response.message ||
+              courierErr.response.error_description ||
+              courierErr.response.error ||
+              JSON.stringify(courierErr.response))
+          : null) ||
+        courierErr.message ||
+        'Pos Malaysia Create Order API failed.';
+
+      return res.status(errStatus).json({
+        success: false,
+        message: `Pos Malaysia Error: ${detailedError}`,
+        apiUsed: posApiUsed,
+        details: courierErr.response || courierErr.message
       });
+    }
+
+    // Deduct inventory safely only AFTER Pos Malaysia Order Create succeeds
+    for (const prod of productsToUpdate) {
+      await prod.save();
     }
 
     // =========================================================================

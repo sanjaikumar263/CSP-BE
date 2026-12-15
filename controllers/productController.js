@@ -23,6 +23,65 @@ const normalizeImageUrl = (url, baseUrl) => {
   return url;
 };
 
+const DEFAULT_PARCEL_DETAILS = {
+  weight: 1,
+  length: 20,
+  width: 15,
+  height: 10,
+  parcelNotes: 'Handle with care',
+  itemCategoryDetails: '02',
+  hscode: ''
+};
+
+const normalizeParcelDetails = (raw) => {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const weight = Number(src.weight);
+  const length = Number(src.length);
+  const width = Number(src.width);
+  const height = Number(src.height);
+
+  return {
+    weight: Number.isFinite(weight) && weight > 0 ? Number(weight.toFixed(2)) : DEFAULT_PARCEL_DETAILS.weight,
+    length: Number.isFinite(length) && length > 0 ? Number(length.toFixed(2)) : DEFAULT_PARCEL_DETAILS.length,
+    width: Number.isFinite(width) && width > 0 ? Number(width.toFixed(2)) : DEFAULT_PARCEL_DETAILS.width,
+    height: Number.isFinite(height) && height > 0 ? Number(height.toFixed(2)) : DEFAULT_PARCEL_DETAILS.height,
+    parcelNotes: typeof src.parcelNotes === 'string' && src.parcelNotes.trim()
+      ? src.parcelNotes.trim().slice(0, 200)
+      : (typeof src.parcel_notes === 'string' && src.parcel_notes.trim()
+        ? src.parcel_notes.trim().slice(0, 200)
+        : DEFAULT_PARCEL_DETAILS.parcelNotes),
+    itemCategoryDetails: typeof src.itemCategoryDetails === 'string' && src.itemCategoryDetails.trim()
+      ? src.itemCategoryDetails.trim()
+      : (typeof src.item_category_details === 'string' && src.item_category_details.trim()
+        ? src.item_category_details.trim()
+        : DEFAULT_PARCEL_DETAILS.itemCategoryDetails),
+    hscode: typeof src.hscode === 'string' ? src.hscode.trim() : DEFAULT_PARCEL_DETAILS.hscode
+  };
+};
+
+const normalizeSizeParcelDetails = (rawList) => {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map(sp => {
+      const size = typeof sp?.size === 'string' ? sp.size.trim() : '';
+      if (!size) return null;
+      const toOptPosNum = (v) => {
+        if (v === '' || v === null || v === undefined) return null;
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Number(n.toFixed(2)) : null;
+      };
+      const weight = toOptPosNum(sp.weight);
+      const length = toOptPosNum(sp.length);
+      const width = toOptPosNum(sp.width);
+      const height = toOptPosNum(sp.height);
+      if (weight === null && length === null && width === null && height === null) {
+        return null;
+      }
+      return { size, weight, length, width, height };
+    })
+    .filter(Boolean);
+};
+
 // Normalize single product
 const normalizeProduct = (product, baseUrl) => {
   if (!product) return product;
@@ -48,6 +107,8 @@ const normalizeProduct = (product, baseUrl) => {
   }
   p.deliveryType = p.deliveryType === 'paid' ? 'paid' : 'free';
   p.deliveryCharge = p.deliveryType === 'paid' ? Number(Number(p.deliveryCharge || 0).toFixed(2)) : 0;
+  p.parcelDetails = normalizeParcelDetails(p.parcelDetails);
+  p.sizeParcelDetails = normalizeSizeParcelDetails(p.sizeParcelDetails);
   return p;
 };
 
@@ -96,7 +157,9 @@ const createProduct = async (req, res) => {
       isFeatured,
       sizeChart,
       deliveryType,
-      deliveryCharge
+      deliveryCharge,
+      parcelDetails,
+      sizeParcelDetails
     } = req.body;
 
     if (!name || price === undefined) {
@@ -217,7 +280,9 @@ const createProduct = async (req, res) => {
       isFeatured: Boolean(isFeatured),
       sizeChart: sizeChart || null,
       deliveryType: deliveryCheck.deliveryType,
-      deliveryCharge: deliveryCheck.deliveryCharge
+      deliveryCharge: deliveryCheck.deliveryCharge,
+      parcelDetails: normalizeParcelDetails(parcelDetails),
+      sizeParcelDetails: normalizeSizeParcelDetails(sizeParcelDetails)
     });
 
     const createdProduct = await product.save();
@@ -382,6 +447,14 @@ const updateProduct = async (req, res) => {
       }
       updateData.deliveryType = deliveryCheck.deliveryType;
       updateData.deliveryCharge = deliveryCheck.deliveryCharge;
+    }
+
+    if (updateData.parcelDetails !== undefined) {
+      updateData.parcelDetails = normalizeParcelDetails(updateData.parcelDetails);
+    }
+
+    if (updateData.sizeParcelDetails !== undefined) {
+      updateData.sizeParcelDetails = normalizeSizeParcelDetails(updateData.sizeParcelDetails);
     }
     // Format colors if provided
     if (updateData.colors) {
