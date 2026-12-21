@@ -777,6 +777,20 @@ const trackOrder = async (req, res) => {
       });
     }
 
+    // Attempt live sync from Pos Malaysia Track & Trace v4 when shipment is still active
+    if (
+      order.shipment?.trackingNumber &&
+      !['Delivered', 'Cancelled', 'Returned'].includes(order.orderStatus)
+    ) {
+      try {
+        await posTrackingService.syncOrderTrackingFromPos(order, {
+          triggeredBy: 'Customer Tracking (Track & Trace v4)'
+        });
+      } catch (syncErr) {
+        console.warn(`[Order Tracking] Live Track & Trace v4 sync skipped for ${order.orderNumber}:`, syncErr.message);
+      }
+    }
+
     // Mask sensitive details for public tracking view
     const maskedName = order.customerDetails.name
       ? order.customerDetails.name.split(' ').map((p, i) => (i === 0 ? p : p[0] + '***')).join(' ')

@@ -69,6 +69,26 @@ const getAdminOrders = async (req, res) => {
     const sortOptions = {};
     sortOptions[sortBy] = sortOrder === 'asc' ? 1 : -1;
 
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfWeek = new Date(startOfToday);
+    startOfWeek.setDate(startOfWeek.getDate() - 6);
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfYear = new Date(now.getFullYear(), 0, 1);
+
+    const effectivePaidDateExpr = { $ifNull: ['$paymentDetails.paidAt', '$createdAt'] };
+    const isPaidExpr = { $eq: ['$paymentStatus', 'Paid'] };
+
+    const filteredDateConds = [isPaidExpr];
+    if (dateFrom) {
+      filteredDateConds.push({ $gte: ['$createdAt', new Date(dateFrom)] });
+    }
+    if (dateTo) {
+      const toD = new Date(dateTo);
+      toD.setHours(23, 59, 59, 999);
+      filteredDateConds.push({ $lte: ['$createdAt', toD] });
+    }
+
     const [orders, totalOrders, statsAgg] = await Promise.all([
       Order.find(query).sort(sortOptions).skip(skip).limit(limitNum),
       Order.countDocuments(query),
@@ -79,7 +99,32 @@ const getAdminOrders = async (req, res) => {
             totalOrders: { $sum: 1 },
             totalRevenue: {
               $sum: {
-                $cond: [{ $eq: ['$paymentStatus', 'Paid'] }, '$totalAmount', 0]
+                $cond: [isPaidExpr, '$totalAmount', 0]
+              }
+            },
+            todayRevenue: {
+              $sum: {
+                $cond: [{ $and: [isPaidExpr, { $gte: [effectivePaidDateExpr, startOfToday] }] }, '$totalAmount', 0]
+              }
+            },
+            weekRevenue: {
+              $sum: {
+                $cond: [{ $and: [isPaidExpr, { $gte: [effectivePaidDateExpr, startOfWeek] }] }, '$totalAmount', 0]
+              }
+            },
+            monthRevenue: {
+              $sum: {
+                $cond: [{ $and: [isPaidExpr, { $gte: [effectivePaidDateExpr, startOfMonth] }] }, '$totalAmount', 0]
+              }
+            },
+            yearRevenue: {
+              $sum: {
+                $cond: [{ $and: [isPaidExpr, { $gte: [effectivePaidDateExpr, startOfYear] }] }, '$totalAmount', 0]
+              }
+            },
+            filteredRevenue: {
+              $sum: {
+                $cond: [{ $and: filteredDateConds }, '$totalAmount', 0]
               }
             },
             pendingCODAmount: {
@@ -124,6 +169,11 @@ const getAdminOrders = async (req, res) => {
     const stats = statsAgg[0] || {
       totalOrders: 0,
       totalRevenue: 0,
+      todayRevenue: 0,
+      weekRevenue: 0,
+      monthRevenue: 0,
+      yearRevenue: 0,
+      filteredRevenue: 0,
       pendingCODAmount: 0,
       pendingCount: 0,
       processingCount: 0,

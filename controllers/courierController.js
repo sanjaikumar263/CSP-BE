@@ -179,6 +179,18 @@ const getShipmentTracking = async (req, res) => {
     const trackingNumber = order.shipment?.trackingNumber;
     const trackingUrl = order.shipment?.trackingUrl || posTrackingService.getTrackingUrl(trackingNumber);
 
+    let liveSyncResult = null;
+    if (req.query.sync === 'true' && trackingNumber) {
+      try {
+        liveSyncResult = await posTrackingService.syncOrderTrackingFromPos(order, {
+          triggeredBy: req.user?.name || 'Admin'
+        });
+      } catch (syncErr) {
+        console.warn('[Courier Controller] Live tracking sync failed:', syncErr.message);
+        liveSyncResult = { success: false, error: syncErr.message };
+      }
+    }
+
     return res.status(200).json({
       success: true,
       orderNumber: order.orderNumber,
@@ -190,7 +202,8 @@ const getShipmentTracking = async (req, res) => {
       serviceName: order.shipment?.serviceName || 'Pos Laju Domestic Standard',
       dispatchedAt: order.shipment?.dispatchedAt || null,
       deliveredAt: order.shipment?.deliveredAt || null,
-      events: order.shipment?.events || []
+      events: order.shipment?.events || [],
+      liveSync: liveSyncResult
     });
   } catch (error) {
     console.error('[Courier Controller] Get Tracking Error:', error);
@@ -198,6 +211,61 @@ const getShipmentTracking = async (req, res) => {
       success: false,
       message: 'Failed to retrieve shipment tracking',
       error: error.message
+    });
+  }
+};
+
+// @desc    Sync Live Tracking Status from Pos Malaysia Track & Trace v4 (/api/tracking-external/v4)
+// @route   POST /api/admin/courier/orders/:orderId/sync-tracking
+// @access  Private (Admin Only)
+const syncShipmentTracking = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findById(orderId);
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'Order not found'
+      });
+    }
+
+    if (!order.shipment?.trackingNumber) {
+      return res.status(400).json({
+        success: false,
+        message: 'This order does not have a Pos Malaysia tracking number yet.'
+      });
+    }
+
+    const syncResult = await posTrackingService.syncOrderTrackingFromPos(order, {
+      triggeredBy: req.user?.name || 'Admin (Track & Trace v4)'
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: syncResult.statusUpdated
+        ? `Tracking synced! Order status updated from ${syncResult.previousStatus} to ${syncResult.currentStatus}.`
+        : (syncResult.addedEventsCount > 0
+          ? `Tracking synced! Added ${syncResult.addedEventsCount} new scan event(s).`
+          : `Tracking checked (${syncResult.totalPosEvents} event(s) on Pos Malaysia). Order is up to date (${syncResult.currentStatus}).`),
+      order: syncResult.order,
+      trackingNumber: syncResult.trackingNumber,
+      addedEventsCount: syncResult.addedEventsCount,
+      totalPosEvents: syncResult.totalPosEvents,
+      previousStatus: syncResult.previousStatus,
+      currentStatus: syncResult.currentStatus,
+      statusUpdated: syncResult.statusUpdated,
+      posMalaysiaResponse: syncResult.rawResponse
+    });
+  } catch (error) {
+    console.error('[Courier Controller] Sync Tracking Error:', error.message);
+    const statusCode = error.statusCode && error.statusCode >= 400 && error.statusCode < 600
+      ? error.statusCode
+      : 502;
+    return res.status(statusCode).json({
+      success: false,
+      message: `Pos Malaysia Track & Trace v4 error: ${error.message}`,
+      details: error.response || error.message
     });
   }
 };
@@ -760,6 +828,7 @@ module.exports = {
   createPosShipment,
   getConsignmentLabel,
   getShipmentTracking,
+  syncShipmentTracking,
   previewBulkOrdersPayload,
   createBulkPosShipments,
   cancelPosShipment,

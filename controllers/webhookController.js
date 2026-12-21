@@ -26,29 +26,41 @@ const handlePosMalaysiaWebhook = async (req, res) => {
       });
     }
 
-    // Support single event or batch events array from SendParcel PRO
+    // Support single event, nested data object, or batch events array from SendParcel PRO
     const rawEvents = Array.isArray(payload.events)
       ? payload.events
-      : (Array.isArray(payload.data) ? payload.data : [payload]);
+      : (Array.isArray(payload.data)
+        ? payload.data
+        : (payload.data && typeof payload.data === 'object' ? [payload.data] : [payload]));
 
     const results = [];
 
     for (const rawEvt of rawEvents) {
-      // Extract tracking number or order reference
-      const trackingNumber = (
+      // Extract tracking number or order reference (supports both camelCase & Pos Malaysia snake_case)
+      const trackingNumber = String(
+        rawEvt.tracking_number ||
+        rawEvt.tracking_no ||
+        rawEvt.connote_no ||
+        rawEvt.consignment_no ||
         rawEvt.trackingNumber ||
         rawEvt.consignmentNo ||
         rawEvt.connoteNumber ||
-        rawEvt.tracking_no ||
+        payload.tracking_number ||
+        payload.tracking_no ||
         payload.trackingNumber ||
         payload.consignmentNo ||
         ''
       ).trim();
 
-      const orderRef = (
+      const orderRef = String(
+        rawEvt.merchant_order_number ||
+        rawEvt.merchant_reference_number ||
+        rawEvt.order_number ||
         rawEvt.orderReference ||
         rawEvt.orderRef ||
         rawEvt.orderId ||
+        payload.merchant_order_number ||
+        payload.order_number ||
         payload.orderReference ||
         payload.orderId ||
         ''
@@ -113,8 +125,18 @@ const handlePosMalaysiaWebhook = async (req, res) => {
       }
 
       // If delivered
-      if (parsedEvent.status === 'Delivered' && !order.shipment.deliveredAt) {
-        order.shipment.deliveredAt = new Date();
+      if (parsedEvent.status === 'Delivered') {
+        if (!order.shipment.deliveredAt) {
+          order.shipment.deliveredAt = parsedEvent.timestamp || new Date();
+        }
+        if (String(order.paymentMethod || 'COD').toUpperCase() === 'COD' && order.paymentStatus === 'Pending') {
+          order.paymentStatus = 'Paid';
+          order.paymentDetails = {
+            ...(order.paymentDetails?.toObject ? order.paymentDetails.toObject() : (order.paymentDetails || {})),
+            paidAt: order.shipment.deliveredAt,
+            collectedBy: 'Pos Malaysia COD Courier'
+          };
+        }
       }
 
       await order.save();

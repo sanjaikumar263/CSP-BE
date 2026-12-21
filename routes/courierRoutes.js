@@ -7,6 +7,7 @@ const {
   createPosShipment,
   getConsignmentLabel,
   getShipmentTracking,
+  syncShipmentTracking,
   cancelPosShipment,
   previewBulkOrdersPayload,
   createBulkPosShipments,
@@ -39,6 +40,7 @@ router.post('/orders/:orderId/preview-payload', previewOrderPayload);
 router.post('/orders/:orderId/create-shipment', createPosShipment);
 router.get('/orders/:orderId/label', getConsignmentLabel);
 router.get('/orders/:orderId/tracking', getShipmentTracking);
+router.post('/orders/:orderId/sync-tracking', syncShipmentTracking);
 router.post('/orders/:orderId/cancel-shipment', cancelPosShipment);
 
 // 4. Bulk Orders Operations (POST /api/order/v2.1/bulk-create)
