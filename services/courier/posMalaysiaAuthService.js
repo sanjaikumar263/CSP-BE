@@ -11,6 +11,7 @@ class PosMalaysiaAuthService {
   constructor() {
     this.cachedToken = null;
     this.tokenExpiresAt = 0;
+    this.inflightTokenPromise = null;
   }
 
   /**
@@ -109,18 +110,21 @@ class PosMalaysiaAuthService {
       const parsedUrl = new URL(urlString);
       const postData = new URLSearchParams(params).toString();
 
+      const timeoutMs = Number(process.env.POS_MALAYSIA_OAUTH_TIMEOUT_MS) || 30000;
       const options = {
         hostname: parsedUrl.hostname,
         port: parsedUrl.port || 443,
         path: parsedUrl.pathname + parsedUrl.search,
         method: 'POST',
+        family: 4, // Force IPv4 to avoid IPv6 connection hangs on cloud containers (Render)
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'Content-Length': Buffer.byteLength(postData),
           'Accept': 'application/json',
-          'User-Agent': 'ClothingShop-Backend/1.0'
+          'Connection': 'close',
+          'User-Agent': 'Mozilla/5.0 (compatible; SendParcelProClient/2.1)'
         },
-        timeout: 15000
+        timeout: timeoutMs
       };
 
       const req = https.request(options, (res) => {
@@ -156,7 +160,11 @@ class PosMalaysiaAuthService {
 
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('Pos Malaysia OAuth request timed out (15s)'));
+        const timeoutErr = new Error(
+          `Pos Malaysia OAuth request to ${parsedUrl.hostname} timed out (${Math.round(timeoutMs / 1000)}s)`
+        );
+        timeoutErr.isTimeout = true;
+        reject(timeoutErr);
       });
 
       req.on('error', (err) => {
@@ -181,6 +189,11 @@ class PosMalaysiaAuthService {
       return this.cachedToken;
     }
 
+    // Share in-flight OAuth handshake across concurrent requests on cold start
+    if (!forceRefresh && this.inflightTokenPromise) {
+      return this.inflightTokenPromise;
+    }
+
     const clientId = this.getClientId();
     const clientSecret = this.getClientSecret();
     const environment = this.getEnvironment();
@@ -195,32 +208,52 @@ class PosMalaysiaAuthService {
 
     console.log(`[Pos Malaysia] Requesting OAuth access token from ${tokenUrl} (${environment} mode)...`);
 
-    try {
-      const response = await this._postFormUrlEncoded(tokenUrl, {
-        grant_type: 'client_credentials',
-        client_id: clientId,
-        client_secret: clientSecret
-      });
+    this.inflightTokenPromise = (async () => {
+      try {
+        let response;
+        try {
+          response = await this._postFormUrlEncoded(tokenUrl, {
+            grant_type: 'client_credentials',
+            client_id: clientId,
+            client_secret: clientSecret
+          });
+        } catch (firstErr) {
+          if (firstErr.isTimeout || /ECONNRESET|ETIMEDOUT|socket hang up/i.test(firstErr.message)) {
+            console.warn(`[Pos Malaysia] First OAuth attempt failed (${firstErr.message}). Retrying once...`);
+            response = await this._postFormUrlEncoded(tokenUrl, {
+              grant_type: 'client_credentials',
+              client_id: clientId,
+              client_secret: clientSecret
+            });
+          } else {
+            throw firstErr;
+          }
+        }
 
-      const data = response.data;
-      const accessToken = data.access_token || data.token;
-      const expiresInSeconds = Number(data.expires_in) || 86400; // default 24h
+        const data = response.data;
+        const accessToken = data.access_token || data.token;
+        const expiresInSeconds = Number(data.expires_in) || 86400; // default 24h
 
-      if (!accessToken) {
-        throw new Error('OAuth endpoint returned 200 OK, but access_token is missing in response body.');
+        if (!accessToken) {
+          throw new Error('OAuth endpoint returned 200 OK, but access_token is missing in response body.');
+        }
+
+        // Cache token
+        this.cachedToken = accessToken;
+        this.tokenExpiresAt = Date.now() + (expiresInSeconds * 1000);
+
+        console.log(`[Pos Malaysia] Access token acquired successfully. Valid for ~${Math.round(expiresInSeconds / 60)} minutes.`);
+        return this.cachedToken;
+      } catch (err) {
+        this.clearTokenCache();
+        console.error(`[Pos Malaysia] OAuth Token Generation Failed (${tokenUrl}):`, err.message);
+        throw err;
+      } finally {
+        this.inflightTokenPromise = null;
       }
+    })();
 
-      // Cache token
-      this.cachedToken = accessToken;
-      this.tokenExpiresAt = Date.now() + (expiresInSeconds * 1000);
-
-      console.log(`[Pos Malaysia] Access token acquired successfully. Valid for ~${Math.round(expiresInSeconds / 60)} minutes.`);
-      return this.cachedToken;
-    } catch (err) {
-      this.clearTokenCache();
-      console.error(`[Pos Malaysia] OAuth Token Generation Failed:`, err.message);
-      throw err;
-    }
+    return this.inflightTokenPromise;
   }
 
   /**

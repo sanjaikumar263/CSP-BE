@@ -21,17 +21,19 @@ class PosMalaysiaClient {
 
         const payloadString = body ? (typeof body === 'string' ? body : JSON.stringify(body)) : null;
 
+        const timeoutMs = Number(process.env.POS_MALAYSIA_API_TIMEOUT_MS) || 30000;
         const options = {
           hostname: fullUrl.hostname,
           port: fullUrl.port || 443,
           path: fullUrl.pathname + fullUrl.search,
           method: method.toUpperCase(),
+          family: 4, // Force IPv4 to prevent IPv6 stalls on cloud hosts
           headers: {
             'Authorization': `Bearer ${token}`,
             'Accept': 'application/json',
-            'User-Agent': 'ClothingShop-Backend/1.0'
+            'User-Agent': 'Mozilla/5.0 (compatible; SendParcelProClient/2.1)'
           },
-          timeout: 20000
+          timeout: timeoutMs
         };
 
         if (payloadString) {
@@ -88,7 +90,7 @@ class PosMalaysiaClient {
 
         req.on('timeout', () => {
           req.destroy();
-          reject(new Error(`Pos Malaysia request to ${endpoint} timed out (20s)`));
+          reject(new Error(`Pos Malaysia request to ${endpoint} timed out (${Math.round(timeoutMs / 1000)}s)`));
         });
 
         req.on('error', (err) => {
