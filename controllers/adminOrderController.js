@@ -3,6 +3,11 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const posTrackingService = require('../services/tracking/posMalaysiaTrackingService');
 const paymentService = require('../services/payment/paymentService');
+const {
+  getMalaysiaCalendarBounds,
+  parseMalaysiaDayStart,
+  parseMalaysiaDayEnd
+} = require('../utils/malaysiaTime');
 
 // @desc    Get all orders with pagination, search, and filters
 // @route   GET /api/admin/orders
@@ -51,15 +56,11 @@ const getAdminOrders = async (req, res) => {
       query.paymentMethod = paymentMethod;
     }
 
-    // Date range filter
+    // Date range filter (anchored to Malaysia Standard Time, UTC+08:00)
     if (dateFrom || dateTo) {
       query.createdAt = {};
-      if (dateFrom) query.createdAt.$gte = new Date(dateFrom);
-      if (dateTo) {
-        const toDate = new Date(dateTo);
-        toDate.setHours(23, 59, 59, 999);
-        query.createdAt.$lte = toDate;
-      }
+      if (dateFrom) query.createdAt.$gte = parseMalaysiaDayStart(dateFrom);
+      if (dateTo) query.createdAt.$lte = parseMalaysiaDayEnd(dateTo);
     }
 
     const pageNum = parseInt(page, 10) || 1;
@@ -69,24 +70,22 @@ const getAdminOrders = async (req, res) => {
     const sortOptions = {};
     sortOptions[sortBy] = sortOrder === 'asc' ? 1 : -1;
 
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startOfWeek = new Date(startOfToday);
-    startOfWeek.setDate(startOfWeek.getDate() - 6);
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const startOfYear = new Date(now.getFullYear(), 0, 1);
+    const {
+      startOfToday,
+      startOfWeek,
+      startOfMonth,
+      startOfYear
+    } = getMalaysiaCalendarBounds(new Date());
 
     const effectivePaidDateExpr = { $ifNull: ['$paymentDetails.paidAt', '$createdAt'] };
     const isPaidExpr = { $eq: ['$paymentStatus', 'Paid'] };
 
     const filteredDateConds = [isPaidExpr];
     if (dateFrom) {
-      filteredDateConds.push({ $gte: ['$createdAt', new Date(dateFrom)] });
+      filteredDateConds.push({ $gte: ['$createdAt', parseMalaysiaDayStart(dateFrom)] });
     }
     if (dateTo) {
-      const toD = new Date(dateTo);
-      toD.setHours(23, 59, 59, 999);
-      filteredDateConds.push({ $lte: ['$createdAt', toD] });
+      filteredDateConds.push({ $lte: ['$createdAt', parseMalaysiaDayEnd(dateTo)] });
     }
 
     const [orders, totalOrders, statsAgg] = await Promise.all([

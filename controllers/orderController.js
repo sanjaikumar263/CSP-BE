@@ -8,10 +8,11 @@ const posClient = require('../services/courier/posMalaysiaClient');
 const posOrderService = require('../services/courier/posMalaysiaOrderService');
 const posAuthService = require('../services/courier/posMalaysiaAuthService');
 const { calculateOrderDelivery } = require('../utils/deliveryHelper');
+const { getMalaysiaDateCompact } = require('../utils/malaysiaTime');
 
-// Helper to generate readable unique order number
+// Helper to generate readable unique order number anchored to Malaysia Standard Time (MYT, UTC+8)
 const generateOrderNumber = () => {
-  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const dateStr = getMalaysiaDateCompact(new Date());
   const rand = Math.floor(1000 + Math.random() * 9000);
   return `CSP-${dateStr}-${rand}`;
 };
@@ -26,18 +27,28 @@ const createOrder = async (req, res) => {
       shippingAddress,
       items,
       paymentMethod = 'COD',
+      paymentId = '',
       selectedShippingService = 'POS_LAJU_DOM',
       idempotencyKey
     } = req.body;
+
+    const normalizedPaymentMethod = String(paymentMethod || 'COD').trim().toUpperCase();
+    const isOnlinePayment = normalizedPaymentMethod !== 'COD';
 
     // 1. Check idempotency
     if (idempotencyKey) {
       const existing = await Order.findOne({ idempotencyKey });
       if (existing) {
+        let existingPayment = null;
+        if (isOnlinePayment && existing.paymentStatus !== 'Paid') {
+          existingPayment = await paymentService.processOrderPayment(existing, { paymentId });
+        }
         return res.status(200).json({
           success: true,
+          requiresRedirect: Boolean(existingPayment?.requiresRedirect),
           message: 'Order already processed (idempotent request)',
-          order: existing
+          order: existing,
+          ...(existingPayment ? { payment: existingPayment } : {})
         });
       }
     }
@@ -47,6 +58,13 @@ const createOrder = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'Please provide customer recipient full name and mobile phone number.'
+      });
+    }
+
+    if (isOnlinePayment && !(customerDetails.email || '').trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide your email address to receive your online payment receipt.'
       });
     }
 
@@ -249,7 +267,7 @@ const createOrder = async (req, res) => {
     const totalAmount = deliveryCalc.grandTotal;
 
     // 7. Generate Order Number & total parcel weight from product parcelDetails
-    // (Inventory is deducted only AFTER Pos Malaysia Order Create succeeds)
+    // (Inventory is deducted only AFTER Pos Malaysia Order Create succeeds for COD, or upfront for Online Payment)
     const orderNumber = generateOrderNumber();
     const parcelWeightKg = Math.max(
       0.1,
@@ -259,6 +277,118 @@ const createOrder = async (req, res) => {
           .toFixed(2)
       )
     );
+
+    // =========================================================================
+    // ONLINE PAYMENT BRANCH (iPay88 Malaysia OPSG)
+    // Reserve stock & create Pending Order; defer Pos Malaysia & email until Paid
+    // =========================================================================
+    if (isOnlinePayment) {
+      for (const prod of productsToUpdate) {
+        await prod.save();
+      }
+
+      const onlineOrder = new Order({
+        orderNumber,
+        userId: req.user ? req.user._id : null,
+        customerDetails: {
+          name: customerDetails.name.trim(),
+          phone: customerDetails.phone.trim(),
+          email: (customerDetails.email || '').trim().toLowerCase()
+        },
+        shippingAddress: {
+          address: shippingAddress.address.trim(),
+          city: shippingAddress.city.trim(),
+          state: shippingAddress.state.trim(),
+          postcode: shippingAddress.postcode.trim(),
+          country: shippingAddress.country || 'Malaysia',
+          notes: (shippingAddress.notes || '').trim()
+        },
+        items: verifiedItems,
+        subtotal: calculatedSubtotal,
+        shippingFee,
+        deliveryBreakdown: {
+          freeDeliveryThreshold: deliveryCalc.freeDeliveryThreshold,
+          baseDeliveryCharge: deliveryCalc.baseDeliveryCharge,
+          freeDeliveryDiscount: deliveryCalc.freeDeliveryDiscount,
+          finalDeliveryCharge: deliveryCalc.deliveryCharge,
+          isFreeDeliveryThresholdMet: deliveryCalc.isFreeDeliveryThresholdMet,
+          productCharges: deliveryCalc.productCharges
+        },
+        totalAmount,
+        currency: 'MYR',
+        paymentMethod: normalizedPaymentMethod,
+        paymentStatus: 'Pending',
+        orderStatus: 'Pending',
+        statusHistory: [
+          {
+            status: 'Pending',
+            note: 'Order created. Redirecting customer to iPay88 online payment gateway.',
+            changedAt: new Date(),
+            changedBy: 'Customer'
+          }
+        ],
+        shipment: {
+          provider: 'Pos Malaysia',
+          serviceCode,
+          serviceName,
+          weightKg: parcelWeightKg,
+          trackingNumbers: [],
+          events: []
+        },
+        idempotencyKey: idempotencyKey || null
+      });
+
+      const savedOnlineOrder = await onlineOrder.save();
+
+      // Save customer first-time shipping address immediately (order stats increment upon Paid)
+      let addressSavedToProfile = false;
+      if (req.user && req.user._id) {
+        try {
+          const customer = await Customer.findById(req.user._id);
+          if (customer) {
+            if (!customer.phone && customerDetails.phone) {
+              customer.phone = customerDetails.phone.trim();
+            }
+            const hasSavedAddress = Array.isArray(customer.addresses) &&
+              customer.addresses.some(a => a && a.address && a.address.trim().length > 0);
+            if (!hasSavedAddress && shippingAddress.address && shippingAddress.address.trim()) {
+              const firstAddress = {
+                fullName: (customerDetails.name || customer.name || '').trim(),
+                phone: (customerDetails.phone || customer.phone || '').trim(),
+                address: shippingAddress.address.trim(),
+                city: (shippingAddress.city || '').trim(),
+                state: (shippingAddress.state || 'Selangor').trim(),
+                postcode: (shippingAddress.postcode || '').trim(),
+                country: (shippingAddress.country || 'Malaysia').trim(),
+                isDefault: true
+              };
+              if (Array.isArray(customer.addresses) && customer.addresses.length > 0) {
+                customer.addresses[0] = firstAddress;
+              } else {
+                customer.addresses = [firstAddress];
+              }
+              addressSavedToProfile = true;
+            }
+            await customer.save({ validateBeforeSave: false });
+          }
+        } catch (custErr) {
+          console.warn('[Order Creation] Could not save customer default address:', custErr.message);
+        }
+      }
+
+      const paymentSession = await paymentService.processOrderPayment(savedOnlineOrder, {
+        paymentId
+      });
+
+      return res.status(201).json({
+        success: true,
+        requiresRedirect: true,
+        message: 'Order created. Redirecting to iPay88 secure payment gateway...',
+        order: savedOnlineOrder,
+        addressSavedToProfile,
+        payment: paymentSession
+      });
+    }
 
     // =========================================================================
     // STEP 1: Call Pos Malaysia Order Create API (Single vs Bulk)

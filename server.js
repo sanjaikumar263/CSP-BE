@@ -15,6 +15,7 @@ const orderRoutes = require('./routes/orderRoutes');
 const adminOrderRoutes = require('./routes/adminOrderRoutes');
 const courierRoutes = require('./routes/courierRoutes');
 const webhookRoutes = require('./routes/webhookRoutes');
+const paymentRoutes = require('./routes/paymentRoutes');
 const Admin = require('./models/Admin');
 const Customer = require('./models/Customer');
 const User = require('./models/User');
@@ -181,6 +182,7 @@ app.use('/api/orders', orderRoutes);
 app.use('/api/admin/orders', adminOrderRoutes);
 app.use('/api/admin/courier', courierRoutes);
 app.use('/api/webhooks', webhookRoutes);
+app.use('/api/payments', paymentRoutes);
 
 // Health Check Endpoint
 app.get('/api/health', (req, res) => {
@@ -214,6 +216,7 @@ const startServer = (port) => {
     console.log(`🛡️ Admin Orders API: http://localhost:${port}/api/admin/orders`);
     console.log(`🚚 Courier API: http://localhost:${port}/api/admin/courier/test-auth`);
     console.log(`📡 Webhook API: http://localhost:${port}/api/webhooks/pos-malaysia/tracking`);
+    console.log(`💳 iPay88 Payment API: http://localhost:${port}/api/payments/ipay88/status`);
     console.log(`🖼️ Banners API: http://localhost:${port}/api/banners`);
     console.log(`🎁 Offers API: http://localhost:${port}/api/offers`);
     console.log(`🏪 Store Info API: http://localhost:${port}/api/store-info`);

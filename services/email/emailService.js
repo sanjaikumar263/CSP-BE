@@ -65,6 +65,9 @@ class EmailService {
     const grandTotal = Number(order.totalAmount || 0).toFixed(2);
     const subtotal = Number(order.subtotal || 0).toFixed(2);
     const shippingFee = Number(order.shippingFee || 0).toFixed(2);
+    const isCod = String(order.paymentMethod || 'COD').toUpperCase() === 'COD';
+    const isPaid = order.paymentStatus === 'Paid';
+    const transId = order.paymentDetails?.transactionId || '';
 
     const itemsHtml = (order.items || []).map(item => `
       <tr>
@@ -98,8 +101,8 @@ class EmailService {
           <!-- Body -->
           <div style="padding: 28px 24px;">
             <div style="text-align: center; margin-bottom: 24px;">
-              <span style="display: inline-block; background-color: #fef3c7; color: #b45309; font-weight: bold; font-size: 12px; padding: 4px 12px; border-radius: 20px; text-transform: uppercase;">
-                Cash on Delivery (COD) Order
+              <span style="display: inline-block; background-color: ${isCod ? '#fef3c7' : '#dcfce7'}; color: ${isCod ? '#b45309' : '#166534'}; font-weight: bold; font-size: 12px; padding: 4px 12px; border-radius: 20px; text-transform: uppercase;">
+                ${isCod ? 'Cash on Delivery (COD) Order' : 'Paid Online via iPay88'}
               </span>
               <h2 style="color: #0A305D; margin: 12px 0 4px; font-size: 20px;">Thank You for Your Order, ${name}!</h2>
               <p style="color: #64748b; font-size: 14px; margin: 0;">Order Reference: <strong style="color: #0A305D;">${order.orderNumber}</strong></p>
@@ -137,7 +140,7 @@ class EmailService {
                 <span>${Number(shippingFee) === 0 ? 'FREE' : 'MYR ' + shippingFee}</span>
               </div>
               <div style="display: flex; justify-content: space-between; padding-top: 8px; border-top: 1px solid #e2e8f0; font-size: 16px; font-weight: bold; color: #0A305D;">
-                <span>Total Due on Delivery (COD):</span>
+                <span>${isCod ? 'Total Due on Delivery (COD):' : (isPaid ? 'Total Paid Online (iPay88):' : 'Order Total:')}</span>
                 <span>MYR ${grandTotal}</span>
               </div>
             </div>
@@ -153,11 +156,18 @@ class EmailService {
               </p>
             </div>
 
-            <!-- COD Instructions -->
+            <!-- Payment Note -->
+            ${isCod ? `
             <div style="background-color: #fffbeb; border-left: 4px solid #f59e0b; padding: 14px; border-radius: 4px; font-size: 12.5px; color: #92400e; margin-bottom: 24px;">
               <strong>Important Delivery Note:</strong><br/>
               Please prepare <strong>MYR ${grandTotal}</strong> in exact cash for the Pos Laju dispatch rider upon package handover.
             </div>
+            ` : `
+            <div style="background-color: #f0fdf4; border-left: 4px solid #16a34a; padding: 14px; border-radius: 4px; font-size: 12.5px; color: #166534; margin-bottom: 24px;">
+              <strong>Online Payment Confirmed:</strong><br/>
+              Your payment of <strong>MYR ${grandTotal}</strong> via iPay88 has been verified${transId ? ` (Transaction ID: <strong>${transId}</strong>)` : ''}. No cash payment is required on delivery.
+            </div>
+            `}
 
             <div style="text-align: center;">
               <a href="https://wa.me/60123456789" style="display: inline-block; padding: 10px 20px; background-color: #16a34a; color: #ffffff; text-decoration: none; border-radius: 6px; font-size: 13px; font-weight: bold;">
@@ -177,7 +187,7 @@ class EmailService {
 
     return await this.sendMail({
       to: email,
-      subject: `Order Confirmed: ${order.orderNumber} (Cash on Delivery) - Chennai Silk Palace`,
+      subject: `Order Confirmed: ${order.orderNumber} (${isCod ? 'Cash on Delivery' : 'Paid via iPay88'}) - Chennai Silk Palace`,
       html
     });
   }
@@ -259,7 +269,7 @@ class EmailService {
             ` : ''}
 
             <p style="font-size: 13px; color: #64748b;">
-              Payment Method: <strong>Cash on Delivery (COD) - MYR ${Number(order.totalAmount).toFixed(2)}</strong>
+              Payment Method: <strong>${String(order.paymentMethod || 'COD').toUpperCase() === 'COD' ? 'Cash on Delivery (COD)' : `Online Payment (${order.paymentMethod} - ${order.paymentStatus})`} - MYR ${Number(order.totalAmount).toFixed(2)}</strong>
             </p>
           </div>
         </div>
