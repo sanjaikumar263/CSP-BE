@@ -68,11 +68,11 @@ async function registerPosConsignmentForOrder(order) {
         paymentMethod: (order.paymentMethod || 'IPAY88').toUpperCase(),
         parcelDetails: {
           weight: parcelWeightKg,
-          length: Number(primaryParcel.length) || 20,
-          width: Number(primaryParcel.width) || 15,
-          height: Number(primaryParcel.height) || 10,
-          parcelNotes: customShippingNotes || primaryParcel.parcelNotes || 'Handle with care',
-          itemCategoryDetails: primaryParcel.itemCategoryDetails || '02'
+          length: Number(primaryParcel.length) || undefined,
+          width: Number(primaryParcel.width) || undefined,
+          height: Number(primaryParcel.height) || undefined,
+          parcelNotes: customShippingNotes || primaryParcel.parcelNotes || '',
+          itemCategoryDetails: primaryParcel.itemCategoryDetails || ''
         },
         shipment: { weightKg: parcelWeightKg }
       };
@@ -104,7 +104,7 @@ async function registerPosConsignmentForOrder(order) {
       shipmentData.events.push({
         eventId: `EVT-POS-${Date.now()}`,
         status: 'Consignment Registered',
-        location: posPayload.sender?.address?.city || 'KLANG',
+        location: posPayload.sender?.address?.city || process.env.POS_MALAYSIA_SENDER_CITY || '',
         description: `Consignment note registered with Pos Malaysia API v2.1 (${trackingNumber}). Routing: ${routingCode || 'Standard'}.`,
         timestamp: new Date(),
         source: 'api',
@@ -128,11 +128,11 @@ async function registerPosConsignmentForOrder(order) {
           paymentMethod: (order.paymentMethod || 'IPAY88').toUpperCase(),
           parcelDetails: {
             weight: itemWeightKg,
-            length: Number(itemPd.length) || 20,
-            width: Number(itemPd.width) || 15,
-            height: Number(itemPd.height) || 10,
-            parcelNotes: customShippingNotes || itemPd.parcelNotes || 'Handle with care',
-            itemCategoryDetails: itemPd.itemCategoryDetails || '02'
+            length: Number(itemPd.length) || undefined,
+            width: Number(itemPd.width) || undefined,
+            height: Number(itemPd.height) || undefined,
+            parcelNotes: customShippingNotes || itemPd.parcelNotes || '',
+            itemCategoryDetails: itemPd.itemCategoryDetails || ''
           },
           shipment: { weightKg: itemWeightKg }
         };
@@ -168,7 +168,7 @@ async function registerPosConsignmentForOrder(order) {
       shipmentData.events.push({
         eventId: `EVT-POS-BULK-${Date.now()}`,
         status: 'Bulk Consignment Registered',
-        location: bulkPayload.order?.[0]?.sender?.address?.city || 'KLANG',
+        location: bulkPayload.order?.[0]?.sender?.address?.city || process.env.POS_MALAYSIA_SENDER_CITY || '',
         description: `Bulk consignments registered with Pos Malaysia API v2.1 (${trackingNumbers.join(', ')}).`,
         timestamp: new Date(),
         source: 'api',
@@ -181,7 +181,7 @@ async function registerPosConsignmentForOrder(order) {
     shipmentData.events.push({
       eventId: `EVT-POS-PENDING-${Date.now()}`,
       status: 'Payment Confirmed • Awaiting Courier Dispatch',
-      location: 'KLANG',
+      location: process.env.POS_MALAYSIA_SENDER_CITY || '',
       description: `Online payment confirmed. Pos Malaysia consignment sync pending (${courierErr.message}).`,
       timestamp: new Date(),
       source: 'system'

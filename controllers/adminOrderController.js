@@ -274,6 +274,19 @@ const updateOrderStatus = async (req, res) => {
       });
     }
 
+    // Guard against fulfilling/shipping an unpaid online (iPay88) order
+    const fulfillmentStatuses = ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered'];
+    if (
+      String(order.paymentMethod || 'COD').toUpperCase() !== 'COD' &&
+      order.paymentStatus !== 'Paid' &&
+      fulfillmentStatuses.includes(status)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot move online order ${order.orderNumber} to '${status}' because payment is '${order.paymentStatus}' (not Paid).`
+      });
+    }
+
     const previousStatus = order.orderStatus;
     order.orderStatus = status;
 
@@ -346,6 +359,13 @@ const updateShipmentDetails = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'Please provide a valid tracking / consignment number.'
+      });
+    }
+
+    if (String(order.paymentMethod || 'COD').toUpperCase() !== 'COD' && order.paymentStatus !== 'Paid') {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot dispatch online order ${order.orderNumber} while payment status is '${order.paymentStatus}'.`
       });
     }
 

@@ -28,8 +28,12 @@ async function findOrderByRefNo(refNo) {
  * Build frontend redirect URL after browser ResponseURL processing
  */
 function buildFrontendRedirectUrl({ status, orderNumber, transId, message }) {
-  const frontendBase = (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
-  const returnPath = (process.env.IPAY88_FRONTEND_RETURN_PATH || '/payment/result').trim();
+  const provider = paymentService.getProvider('IPAY88');
+  const cfg = provider.getConfig();
+  const frontendBase = cfg.frontendUrl;
+  const returnPath = cfg.frontendReturnPath;
+  if (!frontendBase || !returnPath) return null;
+
   const params = new URLSearchParams({
     gateway: 'ipay88',
     status: status || 'failed'
@@ -38,7 +42,6 @@ function buildFrontendRedirectUrl({ status, orderNumber, transId, message }) {
   if (transId) params.set('transId', transId);
   if (message) params.set('message', message);
 
-  if (!frontendBase) return null;
   return `${frontendBase}${returnPath.startsWith('/') ? returnPath : `/${returnPath}`}?${params.toString()}`;
 }
 
@@ -188,8 +191,17 @@ const handleIPay88Response = async (req, res) => {
     const payload = req.body || {};
     const referer = req.get('referer') || req.get('referrer') || '';
 
-    if (referer && !/ipay88\.com(\.my)?|mobile88\.com/i.test(referer)) {
-      console.warn(`[iPay88 ResponseURL] Unexpected HTTP_REFERER header: ${referer}`);
+    if (referer) {
+      try {
+        const provider = paymentService.getProvider('IPAY88');
+        const expectedHost = new URL(provider.getConfig().paymentUrl).hostname.toLowerCase();
+        const refererHost = new URL(referer).hostname.toLowerCase();
+        if (expectedHost && refererHost !== expectedHost) {
+          console.warn(`[iPay88 ResponseURL] Referer host '${refererHost}' differs from configured '${expectedHost}'`);
+        }
+      } catch {
+        // Ignore malformed referer or URL parsing errors
+      }
     }
 
     console.log(`[iPay88 ResponseURL] Received response for RefNo='${payload.RefNo || ''}', Status='${payload.Status || ''}', TransId='${payload.TransId || ''}'`);
@@ -314,7 +326,10 @@ const requeryIPay88Order = async (req, res) => {
     }
 
     // Use the latest RefNo attempted if stored, otherwise orderNumber
-    const lastAttemptRefNo = order.paymentDetails?.lastRefNo || order.orderNumber;
+    const lastAttemptRefNo =
+      order.paymentDetails?.gatewayResponse?.lastRefNo ||
+      order.paymentDetails?.lastRefNo ||
+      order.orderNumber;
     const requeryResult = await paymentService.requeryOrderPayment('IPAY88', {
       refNo: lastAttemptRefNo,
       amount: order.totalAmount
@@ -448,12 +463,13 @@ const getIPay88Health = (req, res) => {
   const cfg = provider.getConfig();
   return res.status(200).json({
     status: 'ACTIVE',
-    gateway: 'iPay88 Malaysia OPSG v1.6.4.4 (HMACSHA512)',
+    gateway: provider.name,
+    signatureType: cfg.signatureType,
     timezone: MALAYSIA_TIMEZONE,
     malaysiaTime: formatMalaysiaDateTime(new Date()),
-    configured: Boolean(cfg.merchantCode && cfg.merchantKey),
-    responseEndpoint: '/api/payments/ipay88/response',
-    backendEndpoint: '/api/payments/ipay88/backend',
+    configured: Boolean(cfg.merchantCode && cfg.merchantKey && cfg.paymentUrl && cfg.responseUrl && cfg.backendUrl),
+    responseUrlConfigured: Boolean(cfg.responseUrl),
+    backendUrlConfigured: Boolean(cfg.backendUrl),
     timestamp: new Date().toISOString()
   });
 };

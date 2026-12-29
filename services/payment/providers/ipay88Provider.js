@@ -2,12 +2,9 @@ const crypto = require('crypto');
 const https = require('https');
 const BasePaymentProvider = require('./baseProvider');
 
-const DEFAULT_PAYMENT_URL = 'https://payment.ipay88.com.my/epayment/entry.asp';
-const DEFAULT_REQUERY_URL = 'https://payment.ipay88.com.my/epayment/enquiry.asp';
-
 class IPay88Provider extends BasePaymentProvider {
   constructor() {
-    super('iPay88 Malaysia OPSG', 'IPAY88');
+    super('iPay88 OPSG', 'IPAY88');
   }
 
   getConfig() {
@@ -15,8 +12,8 @@ class IPay88Provider extends BasePaymentProvider {
     return {
       merchantCode: (process.env.IPAY88_MERCHANT_CODE || '').trim(),
       merchantKey: (process.env.IPAY88_MERCHANT_KEY || '').trim(),
-      paymentUrl: (process.env.IPAY88_PAYMENT_URL || DEFAULT_PAYMENT_URL).trim(),
-      requeryUrl: (process.env.IPAY88_REQUERY_URL || DEFAULT_REQUERY_URL).trim(),
+      paymentUrl: (process.env.IPAY88_PAYMENT_URL || '').trim(),
+      requeryUrl: (process.env.IPAY88_REQUERY_URL || '').trim(),
       responseUrl: (
         process.env.IPAY88_RESPONSE_URL ||
         (baseUrl ? `${baseUrl}/api/payments/ipay88/response` : '')
@@ -25,7 +22,12 @@ class IPay88Provider extends BasePaymentProvider {
         process.env.IPAY88_BACKEND_URL ||
         (baseUrl ? `${baseUrl}/api/payments/ipay88/backend` : '')
       ).trim(),
-      frontendUrl: (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '')
+      frontendUrl: (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, ''),
+      frontendReturnPath: (process.env.IPAY88_FRONTEND_RETURN_PATH || '').trim(),
+      currency: (process.env.IPAY88_CURRENCY || '').trim().toUpperCase(),
+      lang: (process.env.IPAY88_LANG || '').trim(),
+      signatureType: (process.env.IPAY88_SIGNATURE_TYPE || '').trim(),
+      requeryTimeoutMs: Number(process.env.IPAY88_REQUERY_TIMEOUT_MS) || 0
     };
   }
 
@@ -54,7 +56,6 @@ class IPay88Provider extends BasePaymentProvider {
 
   /**
    * Strip "." and "," from amount string before hashing (Sections 3.1 & 3.2)
-   * Example: "1,278.99" -> "127899", "1.00" -> "100"
    */
   normalizeAmountForHash(amountStr) {
     return String(amountStr ?? '').replace(/[.,]/g, '').trim();
@@ -90,14 +91,15 @@ class IPay88Provider extends BasePaymentProvider {
     merchantCode,
     refNo,
     amount,
-    currency = 'MYR',
+    currency,
     xfield1 = ''
   }) {
     const cfg = this.getConfig();
     const key = merchantKey !== undefined ? String(merchantKey) : cfg.merchantKey;
     const code = merchantCode !== undefined ? String(merchantCode) : cfg.merchantCode;
+    const curr = currency !== undefined ? String(currency) : cfg.currency;
     const cleanAmount = this.normalizeAmountForHash(amount);
-    const raw = `${key}${code}${String(refNo)}${cleanAmount}${String(currency)}${String(xfield1 || '')}`;
+    const raw = `${key}${code}${String(refNo)}${cleanAmount}${curr}${String(xfield1 || '')}`;
     return this.computeHmacSha512(raw, key);
   }
 
@@ -111,48 +113,61 @@ class IPay88Provider extends BasePaymentProvider {
     paymentId = '',
     refNo,
     amount,
-    currency = 'MYR',
+    currency,
     status
   }) {
     const cfg = this.getConfig();
     const key = merchantKey !== undefined ? String(merchantKey) : cfg.merchantKey;
     const code = merchantCode !== undefined ? String(merchantCode) : cfg.merchantCode;
+    const curr = currency !== undefined ? String(currency) : cfg.currency;
     const cleanAmount = this.normalizeAmountForHash(amount);
-    const raw = `${key}${code}${String(paymentId ?? '')}${String(refNo)}${cleanAmount}${String(currency)}${String(status)}`;
+    const raw = `${key}${code}${String(paymentId ?? '')}${String(refNo)}${cleanAmount}${curr}${String(status)}`;
     return this.computeHmacSha512(raw, key);
   }
 
   /**
-   * Build signed HTML POST form payload for iPay88 entry.asp (Section 2.3)
+   * Build signed HTML POST form payload for iPay88 paymentUrl (Section 2.3)
    */
   async processPayment(order, options = {}) {
     const cfg = this.getConfig();
 
     if (!cfg.merchantCode || !cfg.merchantKey) {
-      throw new Error('iPay88 credentials (IPAY88_MERCHANT_CODE / IPAY88_MERCHANT_KEY) are not configured.');
+      throw new Error('iPay88 credentials (IPAY88_MERCHANT_CODE / IPAY88_MERCHANT_KEY) are not configured in .env.');
+    }
+    if (!cfg.paymentUrl) {
+      throw new Error('IPAY88_PAYMENT_URL is not configured in .env.');
     }
     if (!cfg.responseUrl || !cfg.backendUrl) {
-      throw new Error('iPay88 callback URLs (IPAY88_RESPONSE_URL / IPAY88_BACKEND_URL) are not configured.');
+      throw new Error('iPay88 callback URLs (IPAY88_RESPONSE_URL / IPAY88_BACKEND_URL) are not configured in .env.');
     }
 
     const refNo = String(options.refNo || order.orderNumber || '').trim().slice(0, 30);
     const formattedAmount = this.formatAmount(order.totalAmount);
-    const currency = String(order.currency || 'MYR').trim().toUpperCase().slice(0, 5);
+    const currency = String(options.currency || order.currency || cfg.currency).trim().toUpperCase().slice(0, 5);
+    const signatureType = String(options.signatureType || cfg.signatureType).trim();
+
+    if (!currency) {
+      throw new Error('Payment currency (order.currency or IPAY88_CURRENCY) is not configured.');
+    }
+    if (!signatureType) {
+      throw new Error('IPAY88_SIGNATURE_TYPE is not configured in .env.');
+    }
+
     const paymentId = options.paymentId !== undefined && options.paymentId !== null
       ? String(options.paymentId).trim()
       : '';
 
     const firstItemName = Array.isArray(order.items) && order.items[0]?.productName
       ? order.items[0].productName
-      : 'Silk Apparel';
+      : refNo;
     const itemCount = Array.isArray(order.items)
       ? order.items.reduce((sum, i) => sum + (Number(i.quantity) || 1), 0)
       : 1;
     const rawProdDesc = options.prodDesc ||
-      (itemCount > 1 ? `${firstItemName} (+${itemCount - 1} more)` : firstItemName);
-    const prodDesc = String(rawProdDesc).replace(/[<>"]/g, '').trim().slice(0, 100) || `Order ${refNo}`;
+      (itemCount > 1 ? `${firstItemName} (+${itemCount - 1})` : firstItemName);
+    const prodDesc = String(rawProdDesc).replace(/[<>"]/g, '').trim().slice(0, 100) || refNo;
 
-    const userName = String(order.customerDetails?.name || 'Customer')
+    const userName = String(order.customerDetails?.name || '')
       .replace(/[<>"]/g, '')
       .trim()
       .slice(0, 100);
@@ -164,12 +179,18 @@ class IPay88Provider extends BasePaymentProvider {
       .trim()
       .slice(0, 20);
 
+    if (!userName) {
+      throw new Error('Customer name is required for iPay88 online payment.');
+    }
     if (!userEmail) {
       throw new Error('Customer email address is required for iPay88 online payment receipts.');
     }
+    if (!userContact) {
+      throw new Error('Customer phone number is required for iPay88 online payment.');
+    }
 
     const remark = String(options.remark || order.orderNumber || '').trim().slice(0, 100);
-    const lang = String(options.lang || 'UTF-8').trim().slice(0, 20);
+    const lang = String(options.lang || cfg.lang || '').trim().slice(0, 20);
     const xfield1 = String(options.xfield1 || '').trim().slice(0, 100);
     const optionalField = options.optional
       ? (typeof options.optional === 'string' ? options.optional : JSON.stringify(options.optional))
@@ -184,7 +205,6 @@ class IPay88Provider extends BasePaymentProvider {
       xfield1
     });
 
-    // All mandatory and optional parameters per Section 2.3
     const formFields = {
       MerchantCode: cfg.merchantCode,
       PaymentId: paymentId,
@@ -197,7 +217,7 @@ class IPay88Provider extends BasePaymentProvider {
       UserContact: userContact,
       Remark: remark,
       Lang: lang,
-      SignatureType: 'HMACSHA512',
+      SignatureType: signatureType,
       Signature: signature,
       ResponseURL: cfg.responseUrl,
       BackendURL: cfg.backendUrl,
@@ -211,7 +231,7 @@ class IPay88Provider extends BasePaymentProvider {
 
     return {
       success: true,
-      paymentMethod: 'IPAY88',
+      paymentMethod: this.code,
       paymentStatus: 'Pending',
       requiresRedirect: true,
       paymentUrl: cfg.paymentUrl,
@@ -250,7 +270,7 @@ class IPay88Provider extends BasePaymentProvider {
     }
 
     if (expectedOrder) {
-      const expectedCurrency = String(expectedOrder.currency || 'MYR').toUpperCase();
+      const expectedCurrency = String(expectedOrder.currency || cfg.currency).toUpperCase();
       if (currency !== expectedCurrency) {
         return {
           valid: false,
@@ -289,7 +309,6 @@ class IPay88Provider extends BasePaymentProvider {
     const hasSignature = Boolean(receivedSignature);
     const signatureValid = hasSignature && this.safeCompareSignature(expectedSignature, receivedSignature);
 
-    // Approved ('1') or Pending ('6') MUST always carry a valid HMAC-SHA512 signature
     if ((status === '1' || status === '6') && !signatureValid) {
       return {
         valid: false,
@@ -302,7 +321,6 @@ class IPay88Provider extends BasePaymentProvider {
       };
     }
 
-    // Declined ('0'): per Section 3.2 page 25, signature is present when transaction is not in gateway error
     if (status === '0' && hasSignature && !signatureValid) {
       return {
         valid: false,
@@ -345,19 +363,18 @@ class IPay88Provider extends BasePaymentProvider {
   }
 
   /**
-   * Server-to-server Re-query against iPay88 enquiry.asp (Section 2.11)
-   * Possible replies:
-   * - "00"                 -> Successful payment
-   * - "Invalid parameters" -> Parameters passed in are incorrect
-   * - "Record not found"   -> Cannot find the record
-   * - "Incorrect amount"   -> Amount differs
-   * - "Payment fail"       -> Payment failed
-   * - "M88Admin"           -> Payment status updated by iPay88 Admin (Fail)
+   * Server-to-server Re-query against IPAY88_REQUERY_URL (Section 2.11)
    */
   async requeryPayment({ refNo, amount, merchantCode }) {
     const cfg = this.getConfig();
+    if (!cfg.requeryUrl) {
+      throw new Error('IPAY88_REQUERY_URL is not configured in .env.');
+    }
+
     const code = (merchantCode || cfg.merchantCode || '').trim();
-    const formattedAmount = typeof amount === 'number' ? this.formatAmount(amount) : this.formatAmount(this.parseAmount(amount));
+    const formattedAmount = typeof amount === 'number'
+      ? this.formatAmount(amount)
+      : this.formatAmount(this.parseAmount(amount));
 
     const params = new URLSearchParams({
       MerchantCode: code,
@@ -368,30 +385,32 @@ class IPay88Provider extends BasePaymentProvider {
     const urlObj = new URL(cfg.requeryUrl);
     const postBody = params.toString();
 
+    const requestOptions = {
+      hostname: urlObj.hostname,
+      port: urlObj.port || 443,
+      path: `${urlObj.pathname}${urlObj.search || ''}`,
+      method: 'POST',
+      family: 4,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': Buffer.byteLength(postBody)
+      }
+    };
+    if (cfg.requeryTimeoutMs > 0) {
+      requestOptions.timeout = cfg.requeryTimeoutMs;
+    }
+
     const rawReply = await new Promise((resolve, reject) => {
-      const req = https.request(
-        {
-          hostname: urlObj.hostname,
-          port: urlObj.port || 443,
-          path: `${urlObj.pathname}${urlObj.search || ''}`,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': Buffer.byteLength(postBody)
-          },
-          timeout: 10000
-        },
-        (res) => {
-          let body = '';
-          res.setEncoding('utf8');
-          res.on('data', (chunk) => {
-            body += chunk;
-          });
-          res.on('end', () => {
-            resolve(body.trim());
-          });
-        }
-      );
+      const req = https.request(requestOptions, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          resolve(body.trim());
+        });
+      });
 
       req.on('timeout', () => {
         req.destroy(new Error('iPay88 requery request timed out'));
@@ -401,7 +420,6 @@ class IPay88Provider extends BasePaymentProvider {
       req.end();
     });
 
-    // Extract last non-empty line in case gateway returns whitespace/lines
     const lines = rawReply.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     const codeReply = lines.length > 0 ? lines[lines.length - 1] : rawReply;
 

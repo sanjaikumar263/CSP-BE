@@ -8,6 +8,7 @@ const posClient = require('../services/courier/posMalaysiaClient');
 const posOrderService = require('../services/courier/posMalaysiaOrderService');
 const posAuthService = require('../services/courier/posMalaysiaAuthService');
 const { calculateOrderDelivery } = require('../utils/deliveryHelper');
+const { releaseSupersededCustomerOnlineOrders } = require('../services/order/abandonedPaymentCleanupService');
 const { getMalaysiaDateCompact } = require('../utils/malaysiaTime');
 
 // Helper to generate readable unique order number anchored to Malaysia Standard Time (MYT, UTC+8)
@@ -88,6 +89,11 @@ const createOrder = async (req, res) => {
         success: false,
         message: 'Order must contain at least one product item.'
       });
+    }
+
+    // Release any previous abandoned Pending iPay88 draft by this customer before checking stock
+    if (req.user && req.user._id) {
+      await releaseSupersededCustomerOnlineOrders(req.user._id);
     }
 
     // 5. Verify Products, Safe Inventory, and Snapshot Prices from DB
@@ -300,7 +306,7 @@ const createOrder = async (req, res) => {
           city: shippingAddress.city.trim(),
           state: shippingAddress.state.trim(),
           postcode: shippingAddress.postcode.trim(),
-          country: shippingAddress.country || 'Malaysia',
+          country: (shippingAddress.country || '').trim() || undefined,
           notes: (shippingAddress.notes || '').trim()
         },
         items: verifiedItems,
@@ -315,7 +321,7 @@ const createOrder = async (req, res) => {
           productCharges: deliveryCalc.productCharges
         },
         totalAmount,
-        currency: 'MYR',
+        currency: (productsToUpdate[0]?.currency || process.env.IPAY88_CURRENCY || '').trim().toUpperCase() || undefined,
         paymentMethod: normalizedPaymentMethod,
         paymentStatus: 'Pending',
         orderStatus: 'Pending',
@@ -357,9 +363,9 @@ const createOrder = async (req, res) => {
                 phone: (customerDetails.phone || customer.phone || '').trim(),
                 address: shippingAddress.address.trim(),
                 city: (shippingAddress.city || '').trim(),
-                state: (shippingAddress.state || 'Selangor').trim(),
+                state: (shippingAddress.state || '').trim(),
                 postcode: (shippingAddress.postcode || '').trim(),
-                country: (shippingAddress.country || 'Malaysia').trim(),
+                country: (shippingAddress.country || '').trim() || undefined,
                 isDefault: true
               };
               if (Array.isArray(customer.addresses) && customer.addresses.length > 0) {

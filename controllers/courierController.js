@@ -94,6 +94,14 @@ const createPosShipment = async (req, res) => {
       });
     }
 
+    // Block shipping an online-payment order that has NOT been paid yet
+    if (String(order.paymentMethod || 'COD').toUpperCase() !== 'COD' && order.paymentStatus !== 'Paid') {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot create Pos Malaysia shipment for unpaid online order ${order.orderNumber} (Payment Status: ${order.paymentStatus}). Please confirm iPay88 payment first.`
+      });
+    }
+
     const options = {
       ...(req.body || {}),
       adminName: req.user?.name || 'Admin'
@@ -285,6 +293,8 @@ const previewBulkOrdersPayload = async (req, res) => {
     } else {
       query.orderStatus = { $in: ['Pending', 'Confirmed', 'Processing', 'Packed'] };
     }
+    // Never include unpaid online (iPay88) orders in bulk consignment preview
+    query.$or = [{ paymentMethod: 'COD' }, { paymentStatus: 'Paid' }];
 
     const orders = await Order.find(query).limit(50);
     if (orders.length === 0) {
@@ -326,6 +336,8 @@ const createBulkPosShipments = async (req, res) => {
     } else {
       query.orderStatus = { $in: ['Pending', 'Confirmed', 'Processing', 'Packed'] };
     }
+    // Never include unpaid online (iPay88) orders in bulk consignment preview
+    query.$or = [{ paymentMethod: 'COD' }, { paymentStatus: 'Paid' }];
 
     const orders = await Order.find(query).limit(50);
     if (orders.length === 0) {

@@ -16,6 +16,7 @@ const adminOrderRoutes = require('./routes/adminOrderRoutes');
 const courierRoutes = require('./routes/courierRoutes');
 const webhookRoutes = require('./routes/webhookRoutes');
 const paymentRoutes = require('./routes/paymentRoutes');
+const { startAbandonedPaymentSweepJob } = require('./services/order/abandonedPaymentCleanupService');
 const Admin = require('./models/Admin');
 const Customer = require('./models/Customer');
 const User = require('./models/User');
@@ -144,6 +145,9 @@ connectDB().then(async () => {
       await StoreInfo.create({});
       console.log('🏪 Auto-seeded default Store Info & About Us content into MongoDB');
     }
+
+    // 5. Start background sweep to reconcile or release incomplete iPay88 orders & restore stock
+    startAbandonedPaymentSweepJob();
   } catch (err) {
     console.error('Failed auto-seeding defaults:', err.message);
   }
