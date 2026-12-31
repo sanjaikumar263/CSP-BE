@@ -464,12 +464,17 @@ const getIPay88Health = (req, res) => {
   return res.status(200).json({
     status: 'ACTIVE',
     gateway: provider.name,
+    merchantCode: cfg.merchantCode || null,
     signatureType: cfg.signatureType,
     timezone: MALAYSIA_TIMEZONE,
     malaysiaTime: formatMalaysiaDateTime(new Date()),
     configured: Boolean(cfg.merchantCode && cfg.merchantKey && cfg.paymentUrl && cfg.responseUrl && cfg.backendUrl),
-    responseUrlConfigured: Boolean(cfg.responseUrl),
-    backendUrlConfigured: Boolean(cfg.backendUrl),
+    activeUrls: {
+      paymentUrl: cfg.paymentUrl || null,
+      responseUrl: cfg.responseUrl || null,
+      backendUrl: cfg.backendUrl || null,
+      frontendUrl: cfg.frontendUrl || null
+    },
     timestamp: new Date().toISOString()
   });
 };
